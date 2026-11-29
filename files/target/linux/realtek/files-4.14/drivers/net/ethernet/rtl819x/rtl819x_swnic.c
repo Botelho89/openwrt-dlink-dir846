@@ -90,6 +90,50 @@ MODULE_PARM_DESC(pid_dump, "log source port/vid/asic0 for the next N RX frames (
  */
 u32 rtl819x_rx_fcs_ok;
 u32 rtl819x_rx_fcs_fail;
+/* T5-diag (DIR-846, 2026-11-29): expose the sampled-FCS counters read-only. */
+module_param_named(rx_fcs_ok, rtl819x_rx_fcs_ok, uint, 0444);
+module_param_named(rx_fcs_fail, rtl819x_rx_fcs_fail, uint, 0444);
+
+/*
+ * T5-diag (DIR-846, 2026-11-29) — pkthdr-ring / mbuf-ring DESYNC instrument.
+ * Observed with rx_dump on a box wedged by a 300 Mbit/s UDP flood
+ * (D-LINK_DIR-846/logs/2026-11-29_t5diag/04_diag_rxdump_wedge.txt):
+ * ph_len[i] == m_len[i+1] for consecutive i (1050/1522 frames swapped their
+ * lengths), i.e. the switch core consumed the two INDEPENDENT rings
+ * (CPURPDCR0 pkthdr ring, CPURMDCR0 mbuf ring) one slot out of step, while this
+ * driver pairs them by index. Hypothesis, not yet proven. These counters only
+ * OBSERVE (no behaviour change): a frame is still delivered exactly as before.
+ *   rx_len_mismatch : frames with ph_len != m_len (healthy box: expected 0)
+ *   rx_mlen_zero    : frames whose mbuf m_len was never written (still 0)
+ *   rx_skew_next    : mismatches where ph_len == m_len of the NEXT slot (+1 skew)
+ *   rx_skew_prev    : mismatches where ph_len == m_len of the PREVIOUS frame (-1 skew)
+ * T5-diag2 (review 2026-11-29_T5diag-pre-gravacao.md I-1/S-1/S-2): the first
+ * RX_DESYNC_LOG mismatches are SNAPSHOTTED into a static buffer (no printk in
+ * the irq-off RX lock: the console is a synchronous 38400-baud UART, ~70 ms per
+ * line, which would itself starve the ring) together with the descriptor
+ * pointers the hardware left behind (ph_mbuf / m_pkthdr), to see whether the
+ * ASIC records the real pairing (the basis for a correct fix). Read them with
+ * `cat /sys/module/rtl819x/parameters/rx_desync_log`; write anything to it to
+ * clear and re-arm (e.g. after a level-3 recovery).
+ */
+u32 rtl819x_rx_len_mismatch;
+u32 rtl819x_rx_mlen_zero;
+u32 rtl819x_rx_skew_next;
+module_param_named(rx_len_mismatch, rtl819x_rx_len_mismatch, uint, 0444);
+module_param_named(rx_mlen_zero, rtl819x_rx_mlen_zero, uint, 0444);
+u32 rtl819x_rx_skew_prev;
+module_param_named(rx_skew_next, rtl819x_rx_skew_next, uint, 0444);
+module_param_named(rx_skew_prev, rtl819x_rx_skew_prev, uint, 0444);
+#define RX_DESYNC_LOG	8
+struct rx_desync_rec {
+	unsigned long jif;
+	u32 seq, idx, ph_len, m_len, prev_m_len, next_m_len;
+	u32 ph_mbuf, exp_mbuf, m_pkthdr, exp_ph;
+	u32 rr0, rr1, mr0, mr1, rpdcr0, rmdcr0;
+};
+static struct rx_desync_rec rx_desync_rec[RX_DESYNC_LOG];
+static int rx_desync_n;		/* records filled since last re-arm */
+static u16 rx_prev_mlen;	/* m_len of the previously received frame */
 
 /* On UP this SoC serialises the engine with irq-off spinlocks. */
 static DEFINE_SPINLOCK(swnic_tx_lock);
@@ -98,6 +142,49 @@ static DEFINE_SPINLOCK(swnic_rx_lock);
 #define SMP_UNLOCK_ETH_XMIT(f)	spin_unlock_irqrestore(&swnic_tx_lock, (f))
 #define SMP_LOCK_ETH_RECV(f)	spin_lock_irqsave(&swnic_rx_lock, (f))
 #define SMP_UNLOCK_ETH_RECV(f)	spin_unlock_irqrestore(&swnic_rx_lock, (f))
+
+/* T5-diag2: rx_desync_log sysfs view (read = dump snapshots, write = re-arm). */
+static int rx_desync_log_get(char *buf, const struct kernel_param *kp)
+{
+	struct rx_desync_rec r[RX_DESYNC_LOG];	/* ~544 B on stack: no shared static between readers */
+	unsigned long flags;
+	int i, n, len = 0;
+
+	spin_lock_irqsave(&swnic_rx_lock, flags);
+	n = rx_desync_n;
+	memcpy(r, rx_desync_rec, sizeof(r));
+	spin_unlock_irqrestore(&swnic_rx_lock, flags);
+
+	len += scnprintf(buf + len, PAGE_SIZE - len,
+			 "records=%d mismatch=%u skew_next=%u skew_prev=%u mlen_zero=%u now=%lu\n",
+			 n, rtl819x_rx_len_mismatch, rtl819x_rx_skew_next,
+			 rtl819x_rx_skew_prev, rtl819x_rx_mlen_zero, jiffies);
+	for (i = 0; i < n; i++)
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "#%u jif=%lu idx=%u ph_len=%u m_len=%u prev_m_len=%u next_m_len=%u ph_mbuf=%08x(exp %08x) m_pkthdr=%08x(exp %08x) rr=%08x/%08x mr=%08x/%08x RPDCR0=%08x RMDCR0=%08x\n",
+				 r[i].seq, r[i].jif, r[i].idx, r[i].ph_len, r[i].m_len,
+				 r[i].prev_m_len, r[i].next_m_len, r[i].ph_mbuf, r[i].exp_mbuf,
+				 r[i].m_pkthdr, r[i].exp_ph, r[i].rr0, r[i].rr1, r[i].mr0,
+				 r[i].mr1, r[i].rpdcr0, r[i].rmdcr0);
+	return len;
+}
+
+static int rx_desync_log_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&swnic_rx_lock, flags);
+	rx_desync_n = 0;
+	spin_unlock_irqrestore(&swnic_rx_lock, flags);
+	return 0;
+}
+
+static const struct kernel_param_ops rx_desync_log_ops = {
+	.set = rx_desync_log_set,
+	.get = rx_desync_log_get,
+};
+module_param_cb(rx_desync_log, &rx_desync_log_ops, NULL, 0644);
+MODULE_PARM_DESC(rx_desync_log, "T5-diag2: snapshots of the first pkthdr/mbuf length mismatches (write to re-arm)");
 
 #define NEXT_IDX(N, RING_SIZE)	(((N) + 1 == (RING_SIZE)) ? 0 : (N) + 1)
 
@@ -366,6 +453,141 @@ err_out:
  * up its cluster sk_buff, refill the slot with a fresh mapped cluster and
  * re-arm both the pkthdr and mbuf descriptors for the switch.
  */
+
+/*
+ * T6 (DIR-846, 2026-11-29) — follow the HARDWARE pkthdr->mbuf link.
+ * Proven on the box (docs/estudos/2026-11-29_wedge_sobrecarga.md §6.8): the switch core takes a free
+ * pkthdr and a free mbuf from the two INDEPENDENT rings and writes the link both ways
+ * (ph->ph_mbuf, mb->m_pkthdr). When a ring runs out under flood they pair ph[i] with mb[i±1]; the
+ * port paired them by INDEX and delivered the wrong cluster with another frame's length (transient
+ * swaps, and the persistent "overload wedge"). The vendor SDK (rtl865xc_swNic.c swNic_receive)
+ * follows pPkthdr->ph_mbuf. With rx_follow_mbuf=1 this driver does the same, but only when the link
+ * is fully consistent: ph_mbuf inside the mbuf pool and 32-B aligned, the mbuf's back-pointer
+ * m_pkthdr == this pkthdr, and the mbuf ring slot CPU-owned. Otherwise it falls back to the index
+ * (the old behaviour) and counts why. Invariant kept in BOTH modes: rx_ri[k] / mb[k]->skb is the
+ * cluster of mbuf k, so the mode can be flipped at runtime at any moment (0644). Default 0 = T5-diag2.
+ *   rx_follow_remap    : frames delivered from mbuf != idx (the bug, now handled)
+ *   rx_follow_badptr   : ph_mbuf outside the pool / misaligned        (fallback to idx)
+ *   rx_follow_disagree : m_pkthdr of that mbuf does not point back      (fallback to idx)
+ *   rx_follow_notowned : that mbuf ring slot is still switch-owned       (retry, then fallback)
+ *   rx_follow_drop     : fallback impossible: mb[idx] is switch-owned too -> the frame is dropped
+ *                        WITHOUT touching any mbuf (only the pkthdr is re-armed)
+ * T6b (review 2026-11-29_T6-pre-gravacao.md I-1): in mode 1 mb[idx] may already have been
+ * delivered and handed back to the switch by an earlier remap, so the index fallback is only taken
+ * when mb[idx] is CPU-owned; otherwise the frame is dropped (never unmap/deliver a cluster the
+ * switch may be filling). A "notowned" link is retried on the next poll (up to RX_FOLLOW_RETRY)
+ * before falling back.
+ * T6c (2026-11-29, after 38/38 floods without wedge in mode 1, study §6.9): DEFAULT = 1, plus the
+ * review hardening: (S-1 of T6b) the index fallback also requires mb[idx]->m_pkthdr to point back
+ * to this pkthdr, otherwise drop; (S-2 of T6) mode 0 never delivers mb[idx] while it is
+ * switch-owned either (drop instead). Mode 0 stays selectable at runtime for A/B and rollback.
+ */
+static int rx_follow_mbuf = 1;
+module_param(rx_follow_mbuf, int, 0644);
+MODULE_PARM_DESC(rx_follow_mbuf, "T6: 1 = pair RX pkthdr->mbuf by the hardware link (vendor behaviour), 0 = by ring index (old)");
+u32 rtl819x_rx_follow_remap, rtl819x_rx_follow_badptr, rtl819x_rx_follow_disagree, rtl819x_rx_follow_notowned;
+u32 rtl819x_rx_follow_drop;
+module_param_named(rx_follow_drop, rtl819x_rx_follow_drop, uint, 0444);
+#define RX_PICK_DROP	0xffffffffu	/* no mbuf may be touched: re-arm the pkthdr only */
+#define RX_PICK_RETRY	0xfffffffeu	/* link not ready: leave the frame for the next poll */
+#define RX_FOLLOW_RETRY	64
+static int rx_follow_retries;
+module_param_named(rx_follow_remap, rtl819x_rx_follow_remap, uint, 0444);
+module_param_named(rx_follow_badptr, rtl819x_rx_follow_badptr, uint, 0444);
+module_param_named(rx_follow_disagree, rtl819x_rx_follow_disagree, uint, 0444);
+module_param_named(rx_follow_notowned, rtl819x_rx_follow_notowned, uint, 0444);
+
+/* Mode-1 fallback to the ring index: only if mb[idx] is CPU-owned (T6b I-1) AND its back-pointer
+ * names this pkthdr (T6c, T6b review S-1). Anything else -> drop without touching an mbuf. */
+static inline uint32 rx_pick_fallback(uint32 idx, volatile uint32 *mr)
+{
+	if ((mr[idx] & DESC_OWNED_BIT) == DESC_RISC_OWNED &&
+	    READ_ONCE(RXMB(idx)->m_pkthdr) == RXPH_P(idx))
+		return idx;
+	rtl819x_rx_follow_drop++;
+	return RX_PICK_DROP;
+}
+
+static inline uint32 rx_pick_mbuf(struct rtl_pktHdr *ph, uint32 idx, volatile uint32 *mr)
+{
+	u32 off, k;
+
+	if (!READ_ONCE(rx_follow_mbuf)) {
+		/* T6c (T6 review S-2): mode 0 also never touches a switch-owned mbuf. */
+		if (unlikely((mr[idx] & DESC_OWNED_BIT) == DESC_SWCORE_OWNED)) {
+			rtl819x_rx_follow_drop++;
+			return RX_PICK_DROP;
+		}
+		return idx;
+	}
+	off = READ_ONCE(ph->ph_mbuf) - RXMB_P(0);
+	if (unlikely(off >= rxCnt * sizeof(struct rtl_mBuf) ||
+		     (off % sizeof(struct rtl_mBuf)))) {
+		rtl819x_rx_follow_badptr++;
+		return rx_pick_fallback(idx, mr);
+	}
+	k = off / sizeof(struct rtl_mBuf);
+	if (likely(k == idx)) {
+		if (unlikely((mr[idx] & DESC_OWNED_BIT) == DESC_SWCORE_OWNED))
+			goto notowned;
+		rx_follow_retries = 0;
+		return idx;
+	}
+	if (unlikely(READ_ONCE(RXMB(k)->m_pkthdr) != RXPH_P(idx))) {
+		rtl819x_rx_follow_disagree++;
+		return rx_pick_fallback(idx, mr);
+	}
+	if (unlikely((mr[k] & DESC_OWNED_BIT) == DESC_SWCORE_OWNED))
+		goto notowned;
+	rx_follow_retries = 0;
+	rtl819x_rx_follow_remap++;
+	return k;
+
+notowned:
+	rtl819x_rx_follow_notowned++;
+	if (++rx_follow_retries <= RX_FOLLOW_RETRY)
+		return RX_PICK_RETRY;
+	rx_follow_retries = 0;
+	rtl819x_rx_follow_drop++;
+	return RX_PICK_DROP;		/* never touch an mbuf the switch still owns */
+}
+
+/* T6: ring occupancy, read-only (scan under the RX lock, ~512 uncached reads, only on read).
+ * A healthy idle box has ~0 CPU-owned slots on both rings. In rx_follow_mbuf=1, a frame the switch
+ * dropped AFTER taking an mbuf would leave that mbuf CPU-owned with no pkthdr pointing at it
+ * (never re-armed): mbuf_cpu growing while pkthdr_cpu stays ~0 = mbuf-ring leak. Backstop: any
+ * level-3 recovery re-initialises both rings (New_swNic_init). */
+static int rx_ring_occ_get(char *buf, const struct kernel_param *kp)
+{
+	volatile uint32 *rr, *mr;
+	unsigned long flags;
+	u32 i, nr = 0, nm = 0, cur;
+
+	if (!rxCnt || !rxRing.orig || !rxMring.orig)
+		return scnprintf(buf, PAGE_SIZE, "rings not allocated\n");
+	SMP_LOCK_ETH_RECV(flags);
+	rr = RXR();
+	mr = RXMR();
+	for (i = 0; i < rxCnt; i++) {
+		if ((rr[i] & DESC_OWNED_BIT) == DESC_RISC_OWNED)
+			nr++;
+		if ((mr[i] & DESC_OWNED_BIT) == DESC_RISC_OWNED)
+			nm++;
+	}
+	cur = rxCurr;
+	SMP_UNLOCK_ETH_RECV(flags);
+	return scnprintf(buf, PAGE_SIZE,
+			 "pkthdr_cpu=%u mbuf_cpu=%u rxCurr=%u follow=%d remap=%u badptr=%u disagree=%u notowned=%u drop=%u\n",
+			 nr, nm, cur, rx_follow_mbuf, rtl819x_rx_follow_remap,
+			 rtl819x_rx_follow_badptr, rtl819x_rx_follow_disagree,
+			 rtl819x_rx_follow_notowned, rtl819x_rx_follow_drop);
+}
+
+static const struct kernel_param_ops rx_ring_occ_ops = {
+	.get = rx_ring_occ_get,
+};
+module_param_cb(rx_ring_occ, &rx_ring_occ_ops, NULL, 0444);
+
 /* True if the current Rx descriptor is CPU(RISC)-owned - i.e. a received frame
  * is waiting to be pulled. Lets the eth poll close the napi_complete re-arm
  * race: a frame landing just after receive() returned "empty" would otherwise
@@ -395,7 +617,8 @@ int32 New_swNic_receive(rtl_nicRx_info *info, int retryCount)
 		void *nskb = NULL;
 		dma_addr_t ndma = 0;
 		unsigned char *nbuf;
-		uint32 idx, slot, len;
+		uint32 idx, slot, len, mbx;
+		u32 t5_prev_mlen = 0;
 
 		if (++loops > 256)	/* bound: never spin holding the Rx lock */
 			break;
@@ -408,8 +631,21 @@ int32 New_swNic_receive(rtl_nicRx_info *info, int retryCount)
 			return RTL_NICRX_NULL;
 		}
 
+		rmb();	/* T6b S-1: descriptor fields only after the own bit */
 		ph = RXPH(idx);
-		mb = RXMB(idx);
+		mbx = rx_pick_mbuf(ph, idx, mr);	/* T6: idx unless rx_follow_mbuf (doc there) */
+		if (unlikely(mbx == RX_PICK_RETRY)) {
+			SMP_UNLOCK_ETH_RECV(flags);
+			return RTL_NICRX_NULL;
+		}
+		if (unlikely(mbx == RX_PICK_DROP)) {
+			/* T6b I-1: drop without touching any mbuf; re-arm the pkthdr only. */
+			wmb();
+			rr[idx] |= DESC_SWCORE_OWNED;
+			rxCurr = NEXT_IDX(idx, rxCnt);
+			continue;
+		}
+		mb = RXMB(mbx);
 		len = ph->ph_len;	/* includes 4-byte FCS */
 
 		{
@@ -422,21 +658,62 @@ int32 New_swNic_receive(rtl_nicRx_info *info, int retryCount)
 			}
 		}
 
+		/* T5-diag: observe pkthdr/mbuf pairing (doc at rtl819x_rx_len_mismatch). */
+		{
+			struct rtl_mBuf *nmb = RXMB(NEXT_IDX(idx, rxCnt));
+			u32 mlen = mb->m_len;
+
+			t5_prev_mlen = rx_prev_mlen;
+			if (unlikely(!mlen)) {
+				rtl819x_rx_mlen_zero++;
+			} else if (unlikely(mlen != len)) {
+				u32 nlen = nmb->m_len;
+
+				rtl819x_rx_len_mismatch++;
+				if (nlen == len)
+					rtl819x_rx_skew_next++;
+				if (t5_prev_mlen == len)
+					rtl819x_rx_skew_prev++;
+				if (rx_desync_n < RX_DESYNC_LOG) {	/* snapshot only: no printk here (I-1) */
+					struct rx_desync_rec *r = &rx_desync_rec[rx_desync_n++];
+
+					r->jif = jiffies;
+					r->seq = rtl819x_rx_len_mismatch;
+					r->idx = idx;
+					r->ph_len = len;
+					r->m_len = mlen;
+					r->prev_m_len = t5_prev_mlen;
+					r->next_m_len = nlen;
+					r->ph_mbuf = ph->ph_mbuf;
+					r->exp_mbuf = RXMB_P(idx);
+					r->m_pkthdr = mb->m_pkthdr;
+					r->exp_ph = RXPH_P(idx);
+					r->rr0 = rr[idx];
+					r->rr1 = rr[NEXT_IDX(idx, rxCnt)];
+					r->mr0 = mr[idx];
+					r->mr1 = mr[NEXT_IDX(idx, rxCnt)];
+					r->rpdcr0 = REG32(CPURPDCR0);
+					r->rmdcr0 = REG32(CPURMDCR0);
+				}
+			}
+			rx_prev_mlen = mlen;
+		}
+
 		/* Belt-and-suspenders: never skb_put an implausible length. */
 		if (len < 15 || len > size_of_cluster) {
 			mb->m_len = 0;
 			wmb();
-			mr[idx] |= DESC_SWCORE_OWNED;
+			mr[mbx] |= DESC_SWCORE_OWNED;
 			rr[idx] |= DESC_SWCORE_OWNED;
 			rxCurr = NEXT_IDX(idx, rxCnt);
 			continue;
 		}
 
-		r_skb = (struct sk_buff *)(uintptr_t)rx_ri[idx].skb;
+		r_skb = (struct sk_buff *)(uintptr_t)rx_ri[mbx].skb;
 		if (!r_skb) {		/* should not happen */
 			mb->m_len = 0;
 			wmb();
-			mr[idx] |= DESC_SWCORE_OWNED;
+			mr[mbx] |= DESC_SWCORE_OWNED;
 			rr[idx] |= DESC_SWCORE_OWNED;
 			rxCurr = NEXT_IDX(idx, rxCnt);
 			continue;
@@ -451,7 +728,7 @@ int32 New_swNic_receive(rtl_nicRx_info *info, int retryCount)
 		}
 
 		/* Hand the received cluster up. */
-		dma_unmap_single(swnic_dmadev, rx_ri[idx].dma,
+		dma_unmap_single(swnic_dmadev, rx_ri[mbx].dma,
 				 size_of_cluster, DMA_FROM_DEVICE);
 		info->input = (void *)r_skb;
 		info->len = len - 4;
@@ -524,7 +801,7 @@ int32 New_swNic_receive(rtl_nicRx_info *info, int retryCount)
 		if (unlikely(rtl819x_rx_dump > 0) && len > 132) {
 			u8 *cv = ((struct sk_buff *)r_skb)->data;
 			volatile u8 *uv = (volatile u8 *)
-				(0xA0000000u | ((u32)rx_ri[idx].dma & 0x1FFFFFFFu));
+				(0xA0000000u | ((u32)rx_ri[mbx].dma & 0x1FFFFFFFu));
 			int i, diff = -1;
 
 			rtl819x_rx_dump--;
@@ -532,18 +809,30 @@ int32 New_swNic_receive(rtl_nicRx_info *info, int retryCount)
 				if (cv[i] != uv[i]) { diff = i; break; }
 			pr_err("rxdump idx=%u ph_len=%u ph_reason=%04x m_len=%u m_next=%08x m_data=%08x dma=%08x cache-vs-uncache-diff@%d\n",
 			       idx, len, ph->ph_reason, mb->m_len, mb->m_next,
-			       mb->m_data, (u32)rx_ri[idx].dma, diff);
+			       mb->m_data, (u32)rx_ri[mbx].dma, diff);
 			print_hex_dump(KERN_ERR, "rxd-head-c: ", DUMP_PREFIX_OFFSET,
 				       16, 1, cv, 48, false);
 			print_hex_dump(KERN_ERR, "rxd-head-u: ", DUMP_PREFIX_OFFSET,
 				       16, 1, (void *)(uintptr_t)uv, 48, false);
 			print_hex_dump(KERN_ERR, "rxd-tail-c: ", DUMP_PREFIX_OFFSET,
 				       16, 1, cv + len - 16, 16, false);
+			/* T5-diag: ring pairing around idx (own bit = bit 0). */
+			{
+				uint32 p = (idx + rxCnt - 1) % rxCnt, n = NEXT_IDX(idx, rxCnt),
+				       n2 = NEXT_IDX(n, rxCnt);
+
+				/* m_len[-1] = the previous frame's m_len saved before it was zeroed (S-2) */
+				pr_err("rxd-ring idx=%u ph_mbuf=%08x(exp %08x) m_pkthdr=%08x(exp %08x) m_len[-1,0,+1,+2]=%u,%u,%u,%u rr[-1..+2]=%08x %08x %08x %08x mr[-1..+2]=%08x %08x %08x %08x RPDCR0=%08x RMDCR0=%08x\n",
+				       idx, ph->ph_mbuf, RXMB_P(idx), mb->m_pkthdr, RXPH_P(idx),
+				       t5_prev_mlen, mb->m_len, RXMB(n)->m_len, RXMB(n2)->m_len,
+				       rr[p], rr[idx], rr[n], rr[n2], mr[p], mr[idx], mr[n], mr[n2],
+				       REG32(CPURPDCR0), REG32(CPURMDCR0));
+			}
 		}
 
 		/* Install the fresh cluster into the mbuf + bookkeeping. */
-		rx_ri[idx].skb = (uintptr_t)nskb;
-		rx_ri[idx].dma = ndma;
+		rx_ri[mbx].skb = (uintptr_t)nskb;
+		rx_ri[mbx].dma = ndma;
 		mb->m_data = (uint32)ndma;
 		mb->m_extbuf = (uint32)ndma;
 		mb->m_len = 0;
@@ -552,7 +841,7 @@ int32 New_swNic_receive(rtl_nicRx_info *info, int retryCount)
 
 		/* Re-arm mbuf first, then pkthdr, then advance. */
 		wmb();
-		mr[idx] |= DESC_SWCORE_OWNED;
+		mr[mbx] |= DESC_SWCORE_OWNED;
 		rr[idx] |= DESC_SWCORE_OWNED;
 		rxCurr = NEXT_IDX(idx, rxCnt);
 

@@ -30,6 +30,8 @@
 # deletes a uci-defaults script that SUCCEEDS, so failing keeps this file and re-runs
 # it next boot instead of silently deleting it having done nothing.
 
+# dir846: este script é só do DIR-842 R1 (guarda por board_name — revisão I6, 2026-11-25)
+[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = gwr1200ac-v1 ] || exit 0
 [ -x /sbin/wifi ] && ! uci -q get wireless.@wifi-iface[0] >/dev/null 2>&1 && \
 	wifi config >/dev/null 2>&1
 

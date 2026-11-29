@@ -10,6 +10,8 @@
 # same here. It lives in `system`, which `sysupgrade` preserves and a `-n` flash
 # regenerates, so: preserved config -> skip; clean flash -> seed.
 # (Cannot key on wireless.radio0: 10_wireless-5g-ifname runs `wifi config` first.)
+# dir846: este script é só do DIR-842 R1 (guarda por board_name — revisão I6, 2026-11-25)
+[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = gwr1200ac-v1 ] || exit 0
 [ "$(uci -q get system.@system[0].dir842_m5_seeded)" = "1" ] && exit 0
 # DIR-842 R1 (RTL8197F) — default first-boot bring-up for the OpenWrt port.
 #

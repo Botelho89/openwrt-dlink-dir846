@@ -39,6 +39,8 @@
 # (8192cd_comapi.c:3431, called from 8192cd_osdep.c:7703). Stock symlinks this
 # directory to /tmp so the file lands in tmpfs instead of causing a flash write
 # on every `wifi up`; do the same.
+# dir846: este script é só do DIR-842 R1 (guarda por board_name — revisão I6, 2026-11-25)
+[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = gwr1200ac-v1 ] || exit 0
 [ -e /etc/Wireless ] || ln -s /tmp /etc/Wireless
 
 [ -e /etc/config/wireless ] || touch /etc/config/wireless

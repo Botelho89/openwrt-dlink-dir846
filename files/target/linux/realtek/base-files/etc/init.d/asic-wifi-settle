@@ -42,6 +42,7 @@ settle_role() {
 }
 
 start() {
+	[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = gwr1200ac-v1 ] || return 0
 	[ "$(settle_role)" = "router" ] || return 0
 	# Backgrounded: boot must never block on this.
 	(

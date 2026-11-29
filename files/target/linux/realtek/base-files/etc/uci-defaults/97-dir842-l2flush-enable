@@ -1,4 +1,6 @@
 #!/bin/sh
 # base-files init scripts are not auto-enabled; create the rc.d symlink once.
+# dir846: este script é só do DIR-842 R1 (guarda por board_name — revisão I6, 2026-11-25)
+[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = gwr1200ac-v1 ] || exit 0
 /etc/init.d/dir842-l2flush enable
 exit 0

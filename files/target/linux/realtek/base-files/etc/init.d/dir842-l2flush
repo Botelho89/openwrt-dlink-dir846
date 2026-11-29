@@ -103,6 +103,7 @@ l2f_loop() {
 }
 
 start() {
+	[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = gwr1200ac-v1 ] || return 0
 	# Verify the pid is actually OUR loop: /var/run is tmpfs so the file cannot
 	# survive a reboot, but within one boot a recycled pid could match.
 	oldpid="$(cat "$PIDFILE" 2>/dev/null)"

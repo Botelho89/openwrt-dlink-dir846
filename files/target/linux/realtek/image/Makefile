@@ -249,6 +249,37 @@ define Device/GWR1200AC-V1
 endef
 TARGET_DEVICES += GWR1200AC-V1
 
+# D-Link DIR-846 A1 (RTL8197FH + RTL8812BRH + RTL8367S, 16 MB MX25L128). Projeto DIR-846, docs/build.md §4.2.
+# Mesma estrutura do firmware oficial: UM header cs6c (burn 0x60000) cobrindo kernel+squashfs, sem bloco FAKE e
+# sem trailer MD5 (o boot code v3.4.11B.9 do 846 não usa). Receita corrigida pela revisão de 2026-11-25:
+#   pad-offset 4k 16  -> squashfs alinhado a 4K CONTANDO o header de 16 B (o mtdsplit procura de 4 em 4 KiB) [B1]
+#   pad-offset 64k 18 -> 16+len num limite de 64K; o deadc0de do pad-rootfs vem logo depois, no início do
+#                        rootfs_data, e o boot code o grava junto (só grava se (16+len)&0xFFF==0)          [B2]
+# Toda imagem passa por scripts/dir846_lint_imagem.py do projeto antes de qualquer gravação. NUNCA mandar o
+# sysupgrade.bin por TFTP: o boot code grava TODO header do arquivo no burnAddr de cada um [B3].
+define Device/DIR846A1
+  $(Device/RealtekDTS)
+  BLOCKSIZE := 64k
+  DEVICE_DTS := DIR846A1
+  DEVICE_TITLE := D-Link DIR-846 A1
+  SUPPORTED_DEVICES := dir-846-a1
+  DEV_PROFILE := DIR846A1
+  IMAGE_SIZE := 15680k
+  CMDLINE := console=ttyS0,38400
+  KERNEL := kernel-bin | append-dtb | lzma | loader-cmdline-compile
+  # M2a: initramfs embrulhado em cs6c para gravar pelo TFTP do boot code (não há boot só da RAM sem serial).
+  KERNEL_INITRAMFS := kernel-bin | append-dtb | lzma | loader-cmdline-compile | pad-offset 64k 18 | cvimg-kernel | pad-rootfs
+  KERNEL_INITRAMFS_SUFFIX := -factory.bin
+  CVIMG_KERNEL_BURN_ADDR := 0x60000
+  CVIMG_LOADER_START_ADDR := 0x81000000
+  IMAGES := factory.bin sysupgrade.bin
+  IMAGE/factory.bin = append-kernel | pad-offset 4k 16 | append-rootfs | pad-offset 64k 18 | cvimg-kernel | pad-rootfs | check-size
+  IMAGE/sysupgrade.bin = append-kernel | pad-offset 4k 16 | append-rootfs | pad-offset 64k 18 | cvimg-kernel | pad-rootfs | append-metadata | check-size
+  # M2: sem Wi-Fi (rádios só no M4/M5; DTS também os desliga).
+  DEVICE_PACKAGES := kmod-leds-gpio kmod-gpio-button-hotplug swconfig
+endef
+TARGET_DEVICES += DIR846A1
+
 define Device/GWR1200AC-V2
   $(Device/GWR1200AC)
   DEVICE_DTS := GWR1200ACV2

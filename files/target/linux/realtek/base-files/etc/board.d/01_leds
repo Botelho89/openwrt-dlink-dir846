@@ -63,6 +63,11 @@ case $board in
     ucidef_set_led_default "wifi0" "wifi0" "rtl8192cd:green:wifi0" "1"
     ucidef_set_led_default "wifi1" "wifi1" "rtl8192cd:green:wifi1" "1"
     ;;
+  dir-846-a1)
+    # D-Link DIR-846 A1: painel frontal tem 5 LEDs (sys em heartbeat no DTS, wps apagado por
+    # padrão, 2G no WMAC/rtl8192cd, 5G no rtw88, Internet/WAN no RTL8367S).
+    ucidef_set_led_default "wps" "wps" "dir846:green:wps" "0"
+    ;;
 esac
 
 board_config_flush

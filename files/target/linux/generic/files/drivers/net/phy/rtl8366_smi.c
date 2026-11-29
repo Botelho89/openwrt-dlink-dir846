@@ -1056,6 +1056,8 @@ static int rtl8366_smi_mii_init(struct rtl8366_smi *smi)
 
 static void rtl8366_smi_mii_cleanup(struct rtl8366_smi *smi)
 {
+	if (!smi->mii_bus)	/* read-only probe: MDIO bus never registered */
+		return;
 	mdiobus_unregister(smi->mii_bus);
 	mdiobus_free(smi->mii_bus);
 }
@@ -1475,6 +1477,13 @@ int rtl8366_smi_init(struct rtl8366_smi *smi)
 	if (err) {
 		dev_err(smi->parent, "chip detection failed, err=%d\n", err);
 		goto err_free_sck;
+	}
+
+	if (smi->ops->probe_readonly && smi->ops->probe_readonly(smi)) {
+		dev_warn(smi->parent,
+			 "read-only probe: no reset/setup/VLAN/port/MDIO writes, boot loader switch config kept\n");
+		rtl8366_debugfs_init(smi);
+		return 0;
 	}
 
 	err = rtl8366_reset(smi);

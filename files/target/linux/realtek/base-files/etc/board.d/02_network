@@ -68,6 +68,27 @@ case $board in
     wan_mac=$(mtd_get_mac_binary boot 24595)
     lan_mac=$(mtd_get_mac_binary boot 24583)
     ;;
+  dir-846-a1)
+    # D-Link DIR-846 A1: switch RTL8367S-VB (ver 0x00a0) em cascata na porta CPU 7 (EXT2).
+    # M3c: a CPU do 8367S-VB é a porta FÍSICA 7 (EXT2), não a 6 do 842 (medido em 2026-11-27:
+    # 0x1219=0x0080, 0x13c3=RGMII). Modelo validado em runtime (degrau D4A): VLAN 1 = "4 7t" (WAN),
+    # VLAN 2 = "0 1 2 3 7t" (LAN) + CPU-tag trap 7. "4:wan" OBRIGATORIAMENTE antes de "0:lan": o
+    # swconfig usa o índice da switch_vlan como VID → VID 1 = WAN (eth0.1), VID 2 = LAN (eth0.2),
+    # casando com rtl819x-eth.c (RTL865X_VID_WAN/LAN).
+    ucidef_add_switch "switch0" \
+      "4:wan" "0:lan" "1:lan" "2:lan" "3:lan" "7t@eth0"
+    # PVID explícito (revisão M3c B-1): o "swconfig load" com reset=1 zera a tabela MC e a VLAN 1 ocupa a
+    # MC0, que todas as portas usam (índice 0) → sem isto os jacks LAN ficariam com PVID 1 (WAN). O
+    # config_generate emite os switch_port DEPOIS das switch_vlan, igual ao degrau D4A validado.
+    for p in 0 1 2 3; do
+      ucidef_add_switch_port_attr "switch0" $p pvid 2
+    done
+    ucidef_add_switch_port_attr "switch0" 4 pvid 1
+    # Bloco "H601" em 0x20000 do mtd0 (docs/porte.md §3.1):
+    #   +0x07 LAN ..:E8 (131079)   +0x0D WAN ..:E9 (131085).  WAN = LAN + 1 (o inverso do 842).
+    lan_mac=$(mtd_get_mac_binary boot 131079)
+    wan_mac=$(mtd_get_mac_binary boot 131085)
+    ;;
   re172-v1)
     wan_mac=$(mtd_get_mac_binary boot 24583)
     lan_mac=$(mtd_get_mac_binary boot 24595)

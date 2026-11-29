@@ -105,6 +105,10 @@ struct rtl8366_smi_ops {
 	int	(*enable_vlan)(struct rtl8366_smi *smi, int enable);
 	int	(*enable_vlan4k)(struct rtl8366_smi *smi, int enable);
 	int	(*enable_port)(struct rtl8366_smi *smi, int port, int enable);
+	/* Optional (DIR-846 M3b): return true to keep the chip exactly as the boot
+	 * loader left it -- rtl8366_smi_init() then skips reset, setup, VLAN init,
+	 * port enable and the MDIO bus, and only registers debugfs. */
+	bool	(*probe_readonly)(struct rtl8366_smi *smi);
 };
 
 struct rtl8366_smi *rtl8366_smi_alloc(struct device *parent);

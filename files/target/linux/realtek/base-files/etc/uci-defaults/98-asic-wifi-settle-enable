@@ -5,5 +5,7 @@
 # nothing creates its /etc/rc.d/ symlink — so it must be enabled once, here.
 # Without it the box boots with a dead WIRELESS datapath (both radios beacon,
 # nobody can associate) while the wired path looks perfectly healthy.
+# dir846: este script é só do DIR-842 R1 (guarda por board_name — revisão I6, 2026-11-25)
+[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = gwr1200ac-v1 ] || exit 0
 /etc/init.d/asic-wifi-settle enable
 exit 0

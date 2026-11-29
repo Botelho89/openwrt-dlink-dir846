@@ -652,13 +652,13 @@ static int rtl8367b_read_phy_reg(struct rtl8366_smi *smi,
 	REG_WR(smi, RTL8367B_IA_CTRL_REG,
 	       RTL8367B_IA_CTRL_CMD_MASK | RTL8367B_IA_CTRL_RW_READ);
 
-	timeout = 5;
+	timeout = 50;
 	do {
 		REG_RD(smi, RTL8367B_IA_STATUS_REG, &data);
 		if ((data & RTL8367B_IA_STATUS_PHY_BUSY) == 0)
 			break;
 
-		if (timeout--) {
+		if (!timeout--) {
 			dev_err(smi->parent, "phy read timed out\n");
 			return -ETIMEDOUT;
 		}
@@ -705,13 +705,13 @@ static int rtl8367b_write_phy_reg(struct rtl8366_smi *smi,
 	REG_WR(smi, RTL8367B_IA_CTRL_REG,
 	       RTL8367B_IA_CTRL_CMD_MASK | RTL8367B_IA_CTRL_RW_WRITE);
 
-	timeout = 5;
+	timeout = 50;
 	do {
 		REG_RD(smi, RTL8367B_IA_STATUS_REG, &data);
 		if ((data & RTL8367B_IA_STATUS_PHY_BUSY) == 0)
 			break;
 
-		if (timeout--) {
+		if (!timeout--) {
 			dev_err(smi->parent, "phy write timed out\n");
 			return -ETIMEDOUT;
 		}
@@ -720,6 +720,97 @@ static int rtl8367b_write_phy_reg(struct rtl8366_smi *smi,
 	} while (1);
 
 	return 0;
+}
+
+/*
+ * RTL8367C/S internal GPHY OCP register read-modify-write, matching vendor
+ * rtl8367c_getAsicPHYOCPReg / rtl8367c_setAsicPHYOCPReg (DIR-846 stock kernel
+ * @0x801a6888 / @0x801a7d24):
+ *   - reg 0x1d15 bits[11:6] (mask 0x0fc0) = ocp[15:10] (0x29 for 0xa400/0xa5d0)
+ *   - IA addr 0x1f02 = 0x2000 | (((ocp >> 6) & 0xf) << 8) | (phy << 5) | ((ocp >> 1) & 0x1f)
+ * Restores 0x1d15[11:6] = 0x29 on exit if another prefix was used, so standard
+ * Clause-22 IA (0xa400) stays valid.
+ */
+static int rtl8367s_ocp_rmw(struct rtl8366_smi *smi, u32 phy, u32 ocp,
+			    u32 mask, u32 set)
+{
+	u32 addr, data, val = 0;
+	u32 prefix = ((ocp >> 10) & 0x3f) << 6;
+	int timeout, err;
+
+	REG_RD(smi, RTL8367B_IA_STATUS_REG, &data);
+	if (data & RTL8367B_IA_STATUS_PHY_BUSY)
+		return -ETIMEDOUT;
+
+	err = rtl8366_smi_rmwr(smi, 0x1d15, 0x0fc0, prefix);
+	if (err)
+		return err;
+
+	addr = 0x2000 | (((ocp >> 6) & 0xf) << 8) | (phy << 5) | ((ocp >> 1) & 0x1f);
+	err = rtl8366_smi_write_reg(smi, RTL8367B_IA_ADDRESS_REG, addr);
+	if (err)
+		goto out_restore;
+	err = rtl8366_smi_write_reg(smi, RTL8367B_IA_CTRL_REG,
+				    RTL8367B_IA_CTRL_CMD_MASK |
+				    RTL8367B_IA_CTRL_RW_READ);
+	if (err)
+		goto out_restore;
+
+	timeout = 50;
+	do {
+		err = rtl8366_smi_read_reg(smi, RTL8367B_IA_STATUS_REG, &data);
+		if (err)
+			goto out_restore;
+		if ((data & RTL8367B_IA_STATUS_PHY_BUSY) == 0)
+			break;
+		if (!timeout--) {
+			err = -ETIMEDOUT;
+			goto out_restore;
+		}
+		udelay(1);
+	} while (1);
+
+	err = rtl8366_smi_read_reg(smi, RTL8367B_IA_READ_DATA_REG, &val);
+	if (err)
+		goto out_restore;
+	val = (val & ~mask) | (set & mask);
+
+	err = rtl8366_smi_write_reg(smi, RTL8367B_IA_WRITE_DATA_REG, val);
+	if (err)
+		goto out_restore;
+	err = rtl8366_smi_write_reg(smi, RTL8367B_IA_ADDRESS_REG, addr);
+	if (err)
+		goto out_restore;
+	err = rtl8366_smi_write_reg(smi, RTL8367B_IA_CTRL_REG,
+				    RTL8367B_IA_CTRL_CMD_MASK |
+				    RTL8367B_IA_CTRL_RW_WRITE);
+	if (err)
+		goto out_restore;
+
+	timeout = 50;
+	do {
+		err = rtl8366_smi_read_reg(smi, RTL8367B_IA_STATUS_REG, &data);
+		if (err)
+			goto out_restore;
+		if ((data & RTL8367B_IA_STATUS_PHY_BUSY) == 0)
+			break;
+		if (!timeout--) {
+			err = -ETIMEDOUT;
+			goto out_restore;
+		}
+		udelay(1);
+	} while (1);
+
+	if (prefix != (0x29 << 6))
+		rtl8366_smi_rmwr(smi, 0x1d15, 0x0fc0, 0x29 << 6);
+	return 0;
+
+out_restore:
+	if (prefix != (0x29 << 6))
+		rtl8366_smi_rmwr(smi, 0x1d15, 0x0fc0, 0x29 << 6);
+	dev_err(smi->parent, "ocp rmw failed (phy=%u ocp=%04x err=%d)\n",
+		phy, ocp, err);
+	return err;
 }
 
 static int rtl8367b_init_regs(struct rtl8366_smi *smi)
@@ -1029,6 +1120,47 @@ static int rtl8367b_extif_init_of(struct rtl8366_smi *smi, int id,
  */
 static struct rtl8366_smi *g_dir842_smi;
 
+/*
+ * DIR-846 A1 (RTL8367S-VB, chip 0x6367 ver 0x00a0) -- M3b "switch em degraus".
+ * The first M3 image ran the full 842 sequence on the 846 and killed the
+ * CPU<->EXT1 trunk (0 frames on every jack), while the M2b image -- which never
+ * wrote a single 8367S register -- forwarded fine with the boot code's config.
+ * So on the 8367S-VB every write is OFF by default and enabled per group:
+ *   bit0 (1): full probe (reset/setup/VLAN init/port enable/MDIO) -- boot only,
+ *             i.e. kernel cmdline rtl8367b.dir846_writes=1; no effect at runtime
+ *   bit1 (2): rtl8367s_cpu_tag_enable() writes (0x1219/0x121a/0x121b/0x890-0x893)
+ *   bit2 (4): rtl8367s_trunk_pause_set() writes (on the VB: EXT2 force reg 0x13c4)
+ *   bit3 (8): setup() on the VB = wake PHYs 0-4 + egress ORIGINAL on 0-4 + CPU
+ *             (run by "swconfig load" with reset=1, i.e. at network start)
+ * M3c (2026-11-27, measured): on the DIR-846 the 8367S CPU uplink is EXT2 =
+ * PHYSICAL PORT 7 (0x1219=0x0080, 0x121a trap 7, 0x13c3=RGMII, 0x13c4=0x1076),
+ * not EXT1/port 6 as on the DIR-842 -- writing the 842 values killed the M3.
+ * bits 1-2 can be flipped at runtime (/sys/module/rtl8367b/parameters/) and are
+ * re-applied by rtl865x_start() on the next "ip link set eth0 down/up".
+ * Single registers can also be poked through debugfs (CONFIG_RTL8366_SMI_DEBUG_FS):
+ * /sys/kernel/debug/rtl8367b/{reg,val}. DIR-842 (ver 0x0020) is unaffected.
+ */
+#define DIR846_W_PROBE		BIT(0)
+#define DIR846_W_CPUTAG		BIT(1)
+#define DIR846_W_PAUSE		BIT(2)
+#define DIR846_W_SETUP		BIT(3)
+/* M3c default: CPU-tag (trap = cpu_port) + minimal setup ON, pause and the full
+ * DIR-842 probe OFF -- exactly the model validated at runtime (D4A + D5). */
+static int dir846_writes = DIR846_W_CPUTAG | DIR846_W_SETUP;
+module_param(dir846_writes, int, 0644);
+MODULE_PARM_DESC(dir846_writes,
+		 "DIR-846 RTL8367S-VB: bitmask of allowed switch writes (1=full probe [boot only], 2=cpu_tag, 4=EXT2 pause, 8=setup: PHY wake + egress ORIGINAL); default 10");
+
+/* Set ONCE by rtl8367b_detect() from the chip id it just read successfully.
+ * Never re-read over SMI here: a failed/garbled re-read must not fall back to
+ * the DIR-842 write path on an 8367S-VB (revisão M3b I-2). */
+static bool dir846_vb;
+
+static bool rtl8367s_is_vb(struct rtl8366_smi *smi)
+{
+	return dir846_vb;
+}
+
 int rtl8367s_cpu_tag_enable(void)
 {
 	struct rtl8366_smi *smi = g_dir842_smi;
@@ -1037,6 +1169,27 @@ int rtl8367s_cpu_tag_enable(void)
 
 	if (!smi)
 		return -ENODEV;
+
+	if (rtl8367s_is_vb(smi)) {
+		u32 cpu = smi->cpu_port, old = 0;
+
+		rtl8366_smi_read_reg(smi, 0x121a, &old);
+		if (!(dir846_writes & DIR846_W_CPUTAG)) {
+			printk(KERN_ERR "DIR846 8367S-VB cpu_tag: writes skipped (dir846_writes bit1=0), 0x121a=%04x kept\n",
+			       old);
+			return 0;
+		}
+		/* EN | INSERTMODE=0 (to all) | TRAP_PORT=cpu | RXBYTECOUNT | 4-byte
+		 * format: 0x02b9 for cpu 7 (validated, D4A). 0x890-0x893 already
+		 * 0xff from the boot code; 0x121b mirrors 0x121a. */
+		rtl8366_smi_write_reg(smi, 0x1219, 1u << cpu);
+		rtl8366_smi_write_reg(smi, 0x121a, 0x0281 | (cpu << 3));
+		rtl8366_smi_read_reg(smi, 0x1219, &v1219);
+		rtl8366_smi_read_reg(smi, 0x121a, &v121a);
+		printk(KERN_ERR "DIR846 8367S-VB cpu_tag ON: cpuPort=%u reg1219=%04x reg121a=%04x->%04x\n",
+		       cpu, v1219, old, v121a);
+		return 0;
+	}
 
 	rtl8366_smi_read_reg(smi, 0x1301, &v1301);
 	cpuport = (((v1301 >> 4) & 0xf) == 1) ? 5 : 6;
@@ -1100,29 +1253,114 @@ int rtl8367s_trunk_pause_set(int on)
 	struct rtl8366_smi *smi = g_dir842_smi;
 	const u32 pause = RTL8367B_DI_FORCE_TXPAUSE | RTL8367B_DI_FORCE_RXPAUSE;
 	u32 old = 0, want, back = 0;
+	int ext = 1;
 	int err;
 
 	if (!smi)
 		return -ENODEV;
 
-	err = rtl8366_smi_read_reg(smi, RTL8367B_DI_FORCE_REG(1), &old);
+	if (rtl8367s_is_vb(smi))
+		ext = 2;	/* DIR-846: the CPU uplink is EXT2 (0x13c4), not EXT1 */
+	err = rtl8366_smi_read_reg(smi, RTL8367B_DI_FORCE_REG(ext), &old);
 	if (err)
 		return err;
+	if (rtl8367s_is_vb(smi) && !(dir846_writes & DIR846_W_PAUSE)) {
+		printk(KERN_ERR "DIR846 8367S-VB EXT2 pause: writes skipped (dir846_writes bit2=0), 0x13c4=%04x kept\n",
+		       old);
+		return 0;
+	}
 	want = on ? (old | pause) : (old & ~pause);
 	if (want == old) {
 		printk(KERN_ERR "DIR842 8367S EXT1 pause: already %s (0x1311=%04x)\n",
 		       on ? "on" : "off", old);
 		return 0;
 	}
-	err = rtl8366_smi_write_reg(smi, RTL8367B_DI_FORCE_REG(1), want);
+	err = rtl8366_smi_write_reg(smi, RTL8367B_DI_FORCE_REG(ext), want);
 	if (err)
 		return err;
-	rtl8366_smi_read_reg(smi, RTL8367B_DI_FORCE_REG(1), &back);
-	printk(KERN_ERR "DIR842 8367S EXT1 pause %s: 0x1311 %04x -> %04x\n",
-	       on ? "ON" : "OFF", old, back);
+	rtl8366_smi_read_reg(smi, RTL8367B_DI_FORCE_REG(ext), &back);
+	printk(KERN_ERR "DIR842 8367S EXT%d pause %s: 0x%04x %04x -> %04x\n",
+	       ext, on ? "ON" : "OFF", RTL8367B_DI_FORCE_REG(ext), old, back);
 	return 0;
 }
 EXPORT_SYMBOL(rtl8367s_trunk_pause_set);
+
+/* M3b: read-only probe on the 8367S-VB unless dir846_writes bit0 is set.
+ * Dumps the boot-code state that the staged tests compare against. */
+static bool rtl8367b_probe_readonly(struct rtl8366_smi *smi)
+{
+	static const u16 regs[] = {
+		0x1219, 0x121a, 0x121b, 0x121c,		/* CPU port mask / CPU-tag ctrl */
+		0x0890, 0x0891, 0x0892, 0x0893,		/* flood / behave masks */
+		0x1305, 0x1307, 0x1311, 0x1d11,		/* EXT1 mode, RGMII delay, force, SDS mux */
+		0x1d15, 0x130f, 0x03f7,			/* OCP prefix, GPHY PDN, TMII */
+		0x1200, 0x07a8, 0x07a9,			/* SWC0, VLAN ctrl, VLAN ingress */
+		0x1b08, 0x1b0a, 0x1b0c,			/* LED force groups */
+	};
+	u32 v;
+	int i;
+
+	if (!rtl8367s_is_vb(smi))
+		return false;
+	g_dir842_smi = smi;	/* cpu_tag/pause helpers stay gated by dir846_writes */
+	if (dir846_writes & DIR846_W_PROBE) {
+		dev_warn(smi->parent, "8367S-VB: full probe requested (dir846_writes=%d)\n",
+			 dir846_writes);
+		return false;
+	}
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		rtl8366_smi_read_reg(smi, regs[i], &v);
+		printk(KERN_ERR "DIR846 8367Sdump[%04x]=%04x\n", regs[i], v);
+	}
+	for (i = 0; i < RTL8367B_NUM_PORTS; i++) {
+		u32 misc = 0, iso = 0, pvid = 0;
+
+		rtl8366_smi_read_reg(smi, RTL8367B_PORT_MISC_CFG_REG(i), &misc);
+		rtl8366_smi_read_reg(smi, RTL8367B_PORT_ISOLATION_REG(i), &iso);
+		rtl8366_smi_read_reg(smi, RTL8367B_VLAN_PVID_CTRL_REG(i), &pvid);
+		printk(KERN_ERR "DIR846 8367Sdump port%d misc=%04x iso=%04x pvidctrl=%04x\n",
+		       i, misc, iso, pvid);
+	}
+	return true;
+}
+
+/* M3c: setup() on the 8367S-VB = only what was validated at runtime on the
+ * DIR-846 (D5: PHY wake; D4A: egress ORIGINAL so the VLAN untag set applies).
+ * No 842 cold bring-up, no maxlen/ingress/isolation/LED writes. */
+static int rtl8367s_vb_setup(struct rtl8366_smi *smi)
+{
+	u32 ports[] = { 0, 1, 2, 3, 4, smi->cpu_port };
+	u32 bmcr, nval;
+	int i, err;
+
+	if (!(dir846_writes & DIR846_W_SETUP)) {
+		dev_warn(smi->parent, "8367S-VB: setup writes skipped (dir846_writes bit3=0)\n");
+		return 0;
+	}
+	err = rtl8366_smi_rmwr(smi, 0x130f, BIT(5), 0);
+	if (err)
+		return err;
+	for (i = 0; i < 5; i++) {
+		if (rtl8367b_read_phy_reg(smi, i, 0, &bmcr) || !(bmcr & 0x0800))
+			continue;
+		nval = (bmcr & ~0x0800u) | 0x0200u;
+		rtl8367b_write_phy_reg(smi, i, 0, nval);
+		dev_info(smi->parent, "8367S-VB: woke PHY %d (BMCR %04x -> %04x)\n",
+			 i, bmcr, nval);
+	}
+	for (i = 0; i < ARRAY_SIZE(ports); i++) {
+		err = rtl8366_smi_rmwr(smi, RTL8367B_PORT_MISC_CFG_REG(ports[i]),
+				       RTL8367B_PORT_MISC_CFG_EGRESS_MODE_MASK <<
+					RTL8367B_PORT_MISC_CFG_EGRESS_MODE_SHIFT,
+				       RTL8367B_PORT_MISC_CFG_EGRESS_MODE_ORIGINAL <<
+					RTL8367B_PORT_MISC_CFG_EGRESS_MODE_SHIFT);
+		if (err)
+			return err;
+	}
+	dev_info(smi->parent, "8367S-VB: setup done (PHY wake, egress ORIGINAL on 0-4 + cpu %u)\n",
+		 smi->cpu_port);
+	return 0;
+}
 
 static int rtl8367b_setup(struct rtl8366_smi *smi)
 {
@@ -1132,6 +1370,9 @@ static int rtl8367b_setup(struct rtl8366_smi *smi)
 
 	pdata = smi->parent->platform_data;
 	g_dir842_smi = smi;
+
+	if (rtl8367s_is_vb(smi))
+		return rtl8367s_vb_setup(smi);
 
 	/*
 	 * DIR-842: the RTL8367S retains a wedged L2/forwarding state across warm
@@ -1228,9 +1469,17 @@ static int rtl8367b_setup(struct rtl8366_smi *smi)
 				{0x2000, 0x1340}, {0x2020, 0x1340}, {0x2040, 0x1340},
 				{0x2060, 0x1340}, {0x2080, 0x1340},
 			};
+			u32 chip_ver = 0;
 			int k;
 
 			rtl8366_smi_write_reg(smi, 0x13c2, 0x0249);	/* magic-ID unlock (leave on) */
+			/* RTL8367S-VB (ver 0x00a0, DIR-846 A1): vendor rtk_switch_init (@0x801a35fc)
+			 * sets OCP 0xa5d0 |= 0x0006 on UTP PHYs 0..4 before restarting autoneg. */
+			rtl8366_smi_read_reg(smi, RTL8367B_CHIP_VER_REG, &chip_ver);
+			if ((chip_ver & 0x00f0) == 0x00a0) {
+				for (k = 0; k < 5; k++)
+					rtl8367s_ocp_rmw(smi, k, 0xa5d0, 0x0006, 0x0006);
+			}
 			for (k = 0; k < ARRAY_SIZE(s_init); k++)
 				rtl8366_smi_write_reg(smi, s_init[k][0], s_init[k][1]);
 			/* EXT1 uplink: RGMII delay BEFORE mode/force (vendor order) */
@@ -1262,6 +1511,31 @@ static int rtl8367b_setup(struct rtl8366_smi *smi)
 			for (k = 0; k <= 7; k++)
 				rtl8366_smi_write_reg(smi, 0x08a2 + k, 0x00ff);	/* no port isolation */
 			dev_info(smi->parent, "RTL8367S: EXT1 RGMII uplink + CPU/forwarding configured (flashed-boot bring-up)\n");
+		}
+
+		/*
+		 * DIR-846 A1 (boot code v3.4.11B.9 @0x8000d08c): the bootloader runs
+		 * init_rtl8367r on every boot (so 0x1219 is already 0x0040 above) and
+		 * powers down port 4's UTP PHY (WAN) via BMCR_PDOWN (0x0800) to isolate
+		 * WAN during TFTP/autoboot. Stock Linux wakes it in
+		 * rtk_port_phyEnableAll_set(1) (@0x801a27c0): clear global GPHY PDN
+		 * (0x130f bit 5) and clear BMCR_PDOWN + restart AN on any powered-down
+		 * UTP port 0..4, leaving already-linked LAN ports untouched (no-op on
+		 * DIR-842 where BMCR_PDOWN is 0).
+		 */
+		rtl8366_smi_rmwr(smi, 0x130f, BIT(5), 0);
+		for (dr = 0; dr < 5; dr++) {
+			u32 bmcr = 0;
+
+			if (rtl8367b_read_phy_reg(smi, dr, 0, &bmcr) == 0 &&
+			    (bmcr & 0x0800)) {
+				u32 nval = (bmcr & ~0x0800u) | 0x0200u;
+
+				rtl8367b_write_phy_reg(smi, dr, 0, nval);
+				dev_info(smi->parent,
+					 "RTL8367S: woke PHY %u from bootloader power-down (BMCR %04x -> %04x)\n",
+					 dr, bmcr, nval);
+			}
 		}
 	}
 
@@ -1588,6 +1862,12 @@ static int rtl8367b_enable_port(struct rtl8366_smi *smi, int port, int enable)
 {
 	int err;
 
+	/* DIR-846: the boot code's isolation already matches LAN/WAN (jacks 0-3 =
+	 * 0x00cf, jack 4 = 0x00d0, CPU 7 = 0xff) and the model was validated with
+	 * it (D4A); PORTS_ALL was never tested on the VB. Disable still works. */
+	if (rtl8367s_is_vb(smi) && enable)
+		return 0;
+
 	REG_WR(smi, RTL8367B_PORT_ISOLATION_REG(port),
 	       (enable) ? RTL8367B_PORTS_ALL : 0);
 
@@ -1880,15 +2160,16 @@ static int rtl8367b_detect(struct rtl8366_smi *smi)
 	}
 
 	/*
-	 * DIR-842 R1: the external switch is an RTL8367S (8367C-family), which
-	 * reports chip_number 0x6367 / chip_ver 0x0020 — not the 8367R-VB's
+	 * DIR-842 R1 / DIR-846 A1: the external switch is an RTL8367S
+	 * (8367C-family), reporting chip_number 0x6367 with chip_ver 0x0020
+	 * (DIR-842) or 0x00a0 (DIR-846, RTL8367S-VB) — not the 8367R-VB's
 	 * 0x1010. Its bit-banged SMI register + VLAN-table interface is
-	 * compatible with these 8367B ops (init_regs derives rlvid 0 ->
-	 * rtl8367r_vb_initvals_0). Accept it so swconfig can drive the WAN/LAN
-	 * VLAN split (M6.2). Confirmed on hardware: the id regs read cleanly.
+	 * compatible with these 8367B ops. Accept both revisions so swconfig
+	 * can drive the WAN/LAN VLAN split.
 	 */
-	if (chip_num == 0x6367 && chip_ver == 0x0020) {
-		chip_name = "8367S";
+	if (chip_num == 0x6367 && (chip_ver == 0x0020 || chip_ver == 0x00a0)) {
+		chip_name = (chip_ver == 0x00a0) ? "8367S-VB" : "8367S";
+		dir846_vb = (chip_ver == 0x00a0);
 	} else switch (chip_ver) {
 	case 0x1000:
 		chip_name = "8367RB";
@@ -1912,6 +2193,7 @@ static struct rtl8366_smi_ops rtl8367b_smi_ops = {
 	.detect		= rtl8367b_detect,
 	.reset_chip	= rtl8367b_reset_chip,
 	.setup		= rtl8367b_setup,
+	.probe_readonly	= rtl8367b_probe_readonly,
 
 	.mii_read	= rtl8367b_mii_read,
 	.mii_write	= rtl8367b_mii_write,
@@ -1966,6 +2248,7 @@ static int  rtl8367b_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, NULL);
 	rtl8366_smi_cleanup(smi);
  err_free_smi:
+	g_dir842_smi = NULL;	/* S-3: setup()/probe_readonly() may have set it */
 	kfree(smi);
 	return err;
 }
@@ -1975,6 +2258,7 @@ static int rtl8367b_remove(struct platform_device *pdev)
 	struct rtl8366_smi *smi = platform_get_drvdata(pdev);
 
 	if (smi) {
+		g_dir842_smi = NULL;
 		rtl8367b_switch_cleanup(smi);
 		platform_set_drvdata(pdev, NULL);
 		rtl8366_smi_cleanup(smi);

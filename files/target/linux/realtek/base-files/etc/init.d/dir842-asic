@@ -231,6 +231,7 @@ asic_up() {
 }
 
 start() {
+	[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = gwr1200ac-v1 ] || return 0
 	# Backgrounded so boot never blocks on the MAC poll + warm-up, but strictly
 	# ordered inside.
 	asic_up &
@@ -241,6 +242,7 @@ stop() {
 }
 
 restart() {
+	[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = gwr1200ac-v1 ] || return 0
 	# Disarm offload while the tables are being rebuilt; asic_up re-arms after the
 	# warm. Running this foreground is deliberate — "restart done" means "datapath
 	# programmed", not "programming scheduled".

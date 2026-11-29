@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * D-Link DIR-846 A1 (RTL8197FH + RTL8812BRH + RTL8367S, 64 MB DDR2, 16 MB MX25L128).
+ *
+ * Versão de TESTE do M2 (plano rota1-m0-m2): Wi-Fi DESLIGADO (wmac/pcie0 disabled; revisão I10) e LED sys
+ * em heartbeat para diagnóstico sem serial. Estrutura igual ao GWR1200ACV1.dts (DIR-842 R1), que funciona.
+ * Fontes de cada valor: projeto DIR-846, docs/porte.md §3/§6 e docs/build.md §4.
+ */
+/dts-v1/;
+
+#include "RTL8197F.dtsi"
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+
+/ {
+	compatible = "dlink,dir-846-a1", "realtek,rtl8197f-soc";
+	model = "D-Link DIR-846 A1";		/* lib/realtek.sh casa *"DIR-846 A1" → board_name dir-846-a1 */
+
+	memory {
+		device_type = "memory";
+		reg = <0x0 0x4000000>;		/* 64 MB (/proc/meminfo do stock) */
+	};
+
+	chosen {
+		bootargs = "console=ttyS0,38400";
+	};
+
+	gpio-keys-polled {
+		compatible = "gpio-keys-polled";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		poll-interval = <20>;
+
+		/* Botão ÚNICO WPS/Reset: gpio1 25 (H1), ativo-baixo — teste físico de 2026-11-25. O boot code lê o
+		 * mesmo pino para parar o autoboot (modo de recuperação). */
+		reset {
+			label = "reset";
+			gpios = <&gpio1 25 GPIO_ACTIVE_LOW>;	/* vendor 57 */
+			linux,code = <KEY_RESTART>;
+		};
+	};
+
+	gpio-leds {
+		compatible = "gpio-leds";
+
+		sys {
+			label = "dir846:green:sys";	/* cor não conferida */
+			gpios = <&gpio1 5 GPIO_ACTIVE_HIGH>;	/* vendor 37, platform data active_low=0 */
+			linux,default-trigger = "heartbeat";	/* M2: indicador de vida sem serial */
+		};
+
+		wps {
+			label = "dir846:green:wps";	/* cor não conferida */
+			gpios = <&gpio1 2 GPIO_ACTIVE_LOW>;	/* vendor 34, platform data active_low=1 */
+		};
+
+		/* gpio1 1 (LED 2.4 GHz) NÃO declarado: o rtl8192cd escreve esse bit direto no registrador (revisão I3). */
+	};
+
+	rtl8367b {
+		compatible = "realtek,rtl8367b";
+		cpu_port = <7>;				/* ✅ porta física 7 = EXT2 (0x1219=0x0080, 0x13c3=1), medido 2026-11-27 */
+		realtek,extif1 = <1 0 1 1 1 1 1 1 2>;	/* inerte no 8367S/VB (extif_init não roda); a CPU é a EXT2 = porta 7 */
+		gpio-sck = <&gpio1 22 GPIO_ACTIVE_HIGH>;	/* SDK id 0x606 (G6) — desmontado do kernel de fábrica */
+		gpio-sda = <&gpio0 19 GPIO_ACTIVE_HIGH>;	/* SDK id 0x203 (C3) */
+	};
+};
+
+/* M2: rádios desligados até M4/M5 (revisão I10). */
+&wmac {
+	status = "disabled";
+};
+
+&pcie0 {
+	status = "disabled";
+};
+
+&gpio0 {
+	status = "okay";
+};
+
+&gpio1 {
+	status = "okay";
+};
+
+&spi0 {
+	status = "okay";
+
+	m25p80@0 {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <41000000>;
+
+		/* Layout IDÊNTICO ao de fábrica (mtd0/mtd1/mtd4 do A52). "boot" inclui o bloco H601 (MACs + dados
+		 * de RF por unidade) em 0x20000: NUNCA gravar. Os MACs são lidos em userspace (board.d/02_network). */
+		partition@0 {
+			label = "boot";
+			reg = <0x0 0x60000>;
+			read-only;
+		};
+
+		/* cs6c (kernel + squashfs) + rootfs_data; o rótulo "firmware" ativa o mtdsplit "cvimg-fw". */
+		partition@60000 {
+			label = "firmware";
+			reg = <0x60000 0xf50000>;
+		};
+
+		/* JFFS2 de configuração da D-Link: preservado para a volta à fábrica. */
+		partition@fb0000 {
+			label = "dlink_config";
+			reg = <0xfb0000 0x50000>;
+			read-only;
+		};
+	};
+};

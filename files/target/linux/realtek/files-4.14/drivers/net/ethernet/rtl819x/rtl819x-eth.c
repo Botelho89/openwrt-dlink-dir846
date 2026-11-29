@@ -436,6 +436,30 @@ int rtl8367s_cpu_tag_enable(void);	/* drivers/net/phy/rtl8367b.c */
  *   echo 1 > /sys/module/rtl819x/parameters/trunk_pause  # pause on  (collapse)
  *   echo 2 > /sys/module/rtl819x/parameters/trunk_pause  # pause off (fix)
  *   ip link set eth0 down; ip link set eth0 up           # re-apply, then measure */
+/* DIR-846 T3 (estudo B, 2026-11-27): RGMII delay bits of the SoC-P0 trunk (P0GMIICR[5:0];
+ * bit4 = TX delay, [3:0] = RX delay). The cold replica below used to hard-code the DIR-842
+ * loader value 0x15 (TX on, RX=5). The DIR-846 boot code leaves 0x00 there (trunk-pre
+ * P0GMIICR=0x00037d00), and on the 846 each engine init then lands "good" or "bad" at
+ * random (large-frame RX wedge on the first burst) — hypothesis: wrong RGMII timing for
+ * this board. Runtime-writable so one boot can A/B it:
+ *   echo 0 > /sys/module/rtl819x/parameters/p0_rgmii_delay   # 846 boot-code value
+ *   echo 2 > /sys/module/rtl819x/parameters/fabric_reset     # re-run rtl865x_start()
+ * -1 (default) = 0x15, i.e. exactly the previous behaviour; 0..0x3f = raw bits[5:0];
+ * anything else falls back to 0x15. Conf_done (bit6) is never set here — the replica
+ * still latches it last, after the settle. */
+static int p0_rgmii_delay = -1;
+module_param(p0_rgmii_delay, int, 0644);
+MODULE_PARM_DESC(p0_rgmii_delay, "SoC-P0 RGMII delay bits P0GMIICR[5:0]: -1=0x15 DIR-842 value (default), 0..0x3f=raw (DIR-846 boot code: 0)");
+
+/* >>> p0_rgmii_delay_bits */
+static u32 rtl819x_p0_delay_bits(int knob)
+{
+	if (knob < 0 || knob > 0x3f)
+		return (1u << 4) | (5u << 0);	/* DIR-842 loader value 0x15 */
+	return (u32)knob;
+}
+/* <<< p0_rgmii_delay_bits */
+
 static int trunk_pause = 2;
 module_param(trunk_pause, int, 0644);
 MODULE_PARM_DESC(trunk_pause, "RGMII-trunk 802.3x pause: 2=force OFF (default, A-2 residual fix), 1=force on (bench A/B collapse), 0=leave loader value");
@@ -708,7 +732,10 @@ static void rtl865x_start(void)
 			v = REG32(RTL819X_SWCORE_BASE + 0x414C);
 			v &= ~((3u << 25) | (3u << 23) | (3u << 18) |
 			       (3u << 16) | (0xFFu << 8) | 0xFFu);
-			v |= (3u << 16) | (0x7Du << 8) | (1u << 4) | (5u << 0);
+			v |= (3u << 16) | (0x7Du << 8) |
+			     rtl819x_p0_delay_bits(p0_rgmii_delay);
+			pr_err("rtl819x p0_rgmii_delay=%d -> P0GMIICR[5:0]=0x%02x\n",
+			       p0_rgmii_delay, rtl819x_p0_delay_bits(p0_rgmii_delay));
 			v |= (3u << 25) | (3u << 18);	/* CFG_CPUC_TAG|CFG_TX_CPUC_TAG, CF_SEL_RGTXC */
 			REG32(RTL819X_SWCORE_BASE + 0x414C) = v;
 			/* 5. PITCR port0 = RGMII (default UTP!) */
@@ -917,7 +944,46 @@ MODULE_PARM_DESC(fabric_autoreset, "wedge detector action: 0=log only, 1/2/3=aut
  */
 static int fabric_gw_rearm = 1;
 module_param(fabric_gw_rearm, int, 0644);
-MODULE_PARM_DESC(fabric_gw_rearm, "level-3 recovery re-arms the ASIC gw program (default 1; set 0 in bridge role)");
+MODULE_PARM_DESC(fabric_gw_rearm, "level-3 recovery re-arms the ASIC gw program (default 1; set 0 in bridge role; forced 0 at probe on DIR-846, overriding the cmdline — writable at runtime)");
+
+/*
+ * DIR-846 T4 (estudo C, sessão 11, 2026-11-28): full fabric reset after EVERY open.
+ *
+ * MEASURED on the DIR-846 A1 (RAM, one boot, logs/2026-11-28_estudo_c/ in the project):
+ * each plain engine init (first open, eth0 down/up, fabric_reset=2) lands "good" or
+ * "bad" at random (~50%: 3/6, 3/6, 2/5 and the T3 sweep). A "bad" init makes the first
+ * full-rate PC->router burst wedge large-frame RX (frames > ~128 B die at the SoC P0
+ * RGMII/MAC ingress; the 8367S side shows 0 FCS/drop/pause). RGMII timing is ruled out
+ * (5 SoC delay values + the stock A52 pair 0x07/0x13c5=0x0007 applied atomically all
+ * keep the same odds). fabric_reset=3 (rtl819x_fabric_full_reset: SIRR FULL_RST +
+ * CM_ACTIVE_SWCORE clock cycle + MEMCR init + snapshot restore) gave 11/11 good inits,
+ * and one level 3 then held 8 x 4 MB back-to-back bursts plus 1 GB of iperf3.
+ * So the bad state is latched in the SoC switch core and only the full reset clears it.
+ * The stock A52 kernel runs FullAndSemiReset() at every ethernet init; the DIR-842
+ * port does the same from userspace (dir842-asic: echo 3 > fabric_reset at boot),
+ * which never runs on the 846 (board_name gate).
+ *
+ * open_full_reset: -1 = auto (ON only on "dlink,dir-846-a1"), 0 = off, 1 = on.
+ * The level 3 is queued on hang_work at the end of ndo_open, i.e. the exact path that
+ * was measured (manual fabric_reset=3); ndo_stop already cancel_work_sync()s it and
+ * hang_work no-ops on !netif_running(). The first open also takes the fabric snapshot
+ * (end of rtl865x_start) BEFORE the queued reset restores from it.
+ */
+static int open_full_reset = -1;
+module_param(open_full_reset, int, 0644);
+MODULE_PARM_DESC(open_full_reset, "queue a level-3 fabric reset after every eth0 open: -1=auto (DIR-846 only, default), 0=off, 1=on");
+
+static bool rtl819x_is_dir846(void)
+{
+	return of_machine_is_compatible("dlink,dir-846-a1");
+}
+
+static bool rtl819x_open_full_reset_on(void)
+{
+	if (open_full_reset < 0)
+		return rtl819x_is_dir846();
+	return open_full_reset != 0;
+}
 
 static int fabric_reset_mode;	/* latched ladder level for the queued hang_work */
 
@@ -1452,9 +1518,12 @@ static int rtl819x_eth_open(struct net_device *dev)
 
 	/* M6.3: the RX IRQ now drives napi; keep the timer only as a slow (~100ms)
 	 * missed-IRQ watchdog so a lost interrupt can't wedge RX. M6.5: the timer
-	 * also runs the fabric-wedge detector, which kicks this work to recover. */
-	INIT_WORK(&priv->hang_work, rtl819x_hang_work);
-	timer_setup(&priv->rx_timer, rtl819x_rx_timer, 0);
+	 * also runs the fabric-wedge detector, which kicks this work to recover.
+	 * T4 (revisão S-1): INIT_WORK/timer_setup now run ONCE in probe. Doing them
+	 * here re-initialised a work that a late timer tick in ndo_stop (between
+	 * cancel_work_sync and del_timer_sync) could have left pending, corrupting
+	 * the workqueue list on the next open — and eth0 down/up is exactly the
+	 * D0b path the LAN acceptance repeats. */
 	mod_timer(&priv->rx_timer, jiffies + RTL819X_WATCHDOG_INTERVAL);
 
 	netif_start_queue(dev);
@@ -1463,6 +1532,21 @@ static int rtl819x_eth_open(struct net_device *dev)
 	 * unless rtl819x.hwnat=1). The static ASIC gateway scaffolding is programmed
 	 * separately by rc.local's `cat /proc/rtl865x_gw`. */
 	rtl819x_hwnat_start(dev);
+
+	/* DIR-846 T4: see open_full_reset. Same latch + work as the manual
+	 * fabric_reset trigger in rtl819x_hang_check(). */
+	if (rtl819x_open_full_reset_on()) {
+		/* revisão S-2: never let a concurrent lower manual/auto level
+		 * (latched in the same window) downgrade the open's level 3. */
+		int prev;
+
+		do {
+			prev = READ_ONCE(fabric_reset_mode);
+		} while (prev < 3 && cmpxchg(&fabric_reset_mode, prev, 3) != prev);
+		schedule_work(&priv->hang_work);
+		netdev_info(dev, "open_full_reset: level-3 fabric reset queued (gw_rearm=%d)\n",
+			    fabric_gw_rearm);
+	}
 
 	netdev_info(dev, "interface up (polling, irq %d unused)\n", priv->irq);
 	return 0;
@@ -1482,6 +1566,9 @@ static int rtl819x_eth_stop(struct net_device *dev)
 	 * !netif_running(). */
 	cancel_work_sync(&priv->hang_work);
 	del_timer_sync(&priv->rx_timer);
+	/* T4 (revisão S-1): a tick that ran between the two calls above may have
+	 * re-queued the work; with the timer now dead, this second cancel is final. */
+	cancel_work_sync(&priv->hang_work);
 	napi_disable(&priv->napi);
 	rtl865x_down();
 	free_irq(priv->irq, dev);
@@ -1511,6 +1598,19 @@ static int rtl819x_eth_probe(struct platform_device *pdev)
 	const void *mac;
 	int ret;
 
+	/* DIR-846 T4: level-3 recoveries (now after every open, see open_full_reset)
+	 * must NOT re-arm the ASIC gw program here. The 846 never runs gw_prog at all
+	 * (dir842-asic is gated off by board_name; hwnat=N; routing is in software),
+	 * so re-arming would program L3/L4 tables and freeze L2 aging (TEACR bit0)
+	 * on a box whose datapath was validated without them. Every level 3 measured
+	 * on the 846 (sessão 11: 11/11 good inits, 8 x 4 MB bursts) ran with
+	 * fabric_gw_rearm=0. Still writable at runtime. */
+	if (rtl819x_is_dir846()) {
+		fabric_gw_rearm = 0;
+		pr_info("rtl819x: DIR-846: fabric_gw_rearm=0, open_full_reset=%d (-1=auto -> %s)\n",
+			open_full_reset, rtl819x_open_full_reset_on() ? "on" : "off");
+	}
+
 	dev = alloc_etherdev(sizeof(*priv));
 	if (!dev)
 		return -ENOMEM;
@@ -1518,6 +1618,9 @@ static int rtl819x_eth_probe(struct platform_device *pdev)
 	SET_NETDEV_DEV(dev, &pdev->dev);
 	priv = netdev_priv(dev);
 	priv->dev = dev;
+	/* T4 (revisão S-1): once per device lifetime, never in ndo_open. */
+	INIT_WORK(&priv->hang_work, rtl819x_hang_work);
+	timer_setup(&priv->rx_timer, rtl819x_rx_timer, 0);
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	priv->base = devm_ioremap_resource(&pdev->dev, res);

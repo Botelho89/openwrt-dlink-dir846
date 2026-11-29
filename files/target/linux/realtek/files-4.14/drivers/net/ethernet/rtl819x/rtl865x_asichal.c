@@ -1561,16 +1561,23 @@ static int gw_prog(struct seq_file *m, void *v)
  * vanish safely and only its register/table programming happens.
  * Takes rtl865x_hal_lock internally (via gw_prog) — caller must NOT hold it.
  */
+static bool gw_armed;
+
 int rtl865x_gw_rearm(void)
 {
 	struct seq_file m;
 
+	if (!gw_armed) {
+		pr_info("rtl865x gw: re-arm skipped (gw_prog never armed)\n");
+		return 0;
+	}
 	memset(&m, 0, sizeof(m));
 	return gw_prog(&m, NULL);
 }
 
 static int gw_proc_open(struct inode *inode, struct file *file)
 {
+	gw_armed = true;
 	return single_open(file, gw_prog, NULL);
 }
 
