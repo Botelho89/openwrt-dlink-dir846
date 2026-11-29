@@ -242,6 +242,21 @@ static uint32 rxCurr;			/* next rx pkthdr the CPU will inspect */
 static uint32 txCurr, txDoneIdx;	/* tx produce / reclaim indices */
 static struct ring_info *rx_ri;		/* [rxCnt] */
 static struct ring_info *tx_ri;		/* [txCnt] */
+/*
+ * T6d (audit 2026-11-29 I-1): true only between a SUCCESSFUL New_swNic_init() and the next
+ * init/freeRings. If a re-init fails, err_out frees the pools; the poll (rx_timer forces it every
+ * tick), xmit and rxPending would then dereference freed/NULL rings. Every entry point checks this
+ * first and behaves as "ring empty / ring full". Written only with the engine stopped and napi
+ * disabled (ndo_open, hang_work, ndo_stop), read by the poll/xmit paths.
+ */
+static bool swnic_ready;
+/* T6d (audit W-2): RX frames dropped because no replacement cluster could be allocated (the
+ * received cluster is re-armed in place instead of stalling the ring). Also counted in rx_dropped. */
+u32 rtl819x_rx_oom_recycle;
+module_param_named(rx_oom_recycle, rtl819x_rx_oom_recycle, uint, 0444);
+/* T6d (audit I-1): RX clusters re-used (not freed + re-allocated) by a re-init. */
+u32 rtl819x_rx_init_reuse;
+module_param_named(rx_init_reuse, rtl819x_rx_init_reuse, uint, 0444);
 
 /* Element accessors: struct via uncached virt, phys via bus base. */
 static inline struct rtl_pktHdr *RXPH(uint32 i)
@@ -322,6 +337,13 @@ int32 New_swNic_init(uint32 userNeedRxPkthdrRingCnt[NEW_NIC_MAX_RX_DESC_RING],
 	 * so there is no concurrent receive; and the allocations below may sleep
 	 * (dma_alloc_coherent/GFP_KERNEL), which must not happen under the
 	 * irq-off Rx spinlock. */
+	swnic_ready = false;	/* T6d I-1: rings unusable until this init succeeds */
+
+	/* T6d I-1: a re-init keeps the pools, so the counts must not change under them. */
+	if (rxPh.orig && (rxCnt != userNeedRxPkthdrRingCnt[0] ||
+			  txCnt != userNeedTxPkthdrRingCnt[0] || size_of_cluster != clusterSize))
+		return -EINVAL;
+
 	size_of_cluster = clusterSize;
 	rxCnt = userNeedRxPkthdrRingCnt[0];
 	txCnt = userNeedTxPkthdrRingCnt[0];
@@ -353,6 +375,19 @@ int32 New_swNic_init(uint32 userNeedRxPkthdrRingCnt[NEW_NIC_MAX_RX_DESC_RING],
 		struct rtl_pktHdr *ph = TXPH(j);
 		struct rtl_mBuf *mb = TXMB(j);
 
+		/* T6d (audit W-6): a re-init (recovery levels 1-3, and the level 3 queued by every
+		 * open on the 846) used to zero tx_ri[j].skb below without unmapping/freeing it,
+		 * leaking every frame still queued for TX. The engine is stopped here (rtl865x_down
+		 * ran before), and TX DMA only READS the buffer, so freeing cannot corrupt memory. */
+		if (tx_ri[j].skb) {
+			struct sk_buff *stale = (struct sk_buff *)(uintptr_t)tx_ri[j].skb;
+
+			if (tx_ri[j].dma)
+				dma_unmap_single(swnic_dmadev, tx_ri[j].dma, stale->len,
+						 DMA_TO_DEVICE);
+			dev_kfree_skb_any(stale);
+		}
+
 		ph->ph_mbuf = TXMB_P(j);
 		ph->ph_len = 0;
 		ph->ph_flags = PKTHDR_USED | PKT_OUTGOING;
@@ -382,6 +417,29 @@ int32 New_swNic_init(uint32 userNeedRxPkthdrRingCnt[NEW_NIC_MAX_RX_DESC_RING],
 		dma_addr_t dma = 0;
 		unsigned char *buf;
 
+		/*
+		 * T6d (audit I-1): a re-init RE-USES the cluster already in slot j instead of freeing
+		 * it and allocating 256 fresh GFP_ATOMIC clusters. That allocation was the only way a
+		 * recovery could fail half-way (and the caller then restarted DMA on freed rings).
+		 * A cluster still in the ring was never handed to the stack and stays DMA-mapped
+		 * FROM_DEVICE; the sync below re-invalidates its cache lines (the CPU never wrote
+		 * them, this is belt-and-braces). Invariant kept: rx_ri[j] = cluster of mbuf j.
+		 * A clobbered shinfo (rx_cluster_shinfo_sane) is not trusted: freed and replaced.
+		 */
+		if (rx_ri[j].skb && rx_ri[j].dma) {
+			struct sk_buff *old = (struct sk_buff *)(uintptr_t)rx_ri[j].skb;
+
+			if (rx_cluster_shinfo_sane(old, j)) {
+				dma_sync_single_for_device(swnic_dmadev, rx_ri[j].dma,
+							   size_of_cluster, DMA_FROM_DEVICE);
+				skb = old;
+				dma = rx_ri[j].dma;
+				buf = (unsigned char *)(uintptr_t)dma;
+				rtl819x_rx_init_reuse++;
+				goto have_buf;
+			}
+		}
+
 		/* free any stale cluster from a prior init without free */
 		if (rx_ri[j].skb) {
 			struct sk_buff *stale =
@@ -390,7 +448,7 @@ int32 New_swNic_init(uint32 userNeedRxPkthdrRingCnt[NEW_NIC_MAX_RX_DESC_RING],
 			if (rx_ri[j].dma)
 				dma_unmap_single(swnic_dmadev, rx_ri[j].dma,
 						 size_of_cluster, DMA_FROM_DEVICE);
-			rx_cluster_shinfo_sane(stale, j);
+			rx_cluster_shinfo_sane(stale, j);	/* idempotent: clears a clobbered shinfo */
 			dev_kfree_skb_any(stale);
 			rx_ri[j].skb = 0;
 			rx_ri[j].dma = 0;
@@ -399,6 +457,7 @@ int32 New_swNic_init(uint32 userNeedRxPkthdrRingCnt[NEW_NIC_MAX_RX_DESC_RING],
 		buf = alloc_rx_buf(&skb, clusterSize, &dma);
 		if (!buf)
 			goto err_out;
+have_buf:
 
 		ph->ph_mbuf = RXMB_P(j);
 		ph->ph_len = 0;
@@ -440,6 +499,7 @@ int32 New_swNic_init(uint32 userNeedRxPkthdrRingCnt[NEW_NIC_MAX_RX_DESC_RING],
 	REG32(CPURPDCR5) = (uint32)rxRing.phys;
 	REG32(CPURMDCR0) = (uint32)rxMring.phys;
 
+	swnic_ready = true;
 	return SUCCESS;
 
 err_out:
@@ -465,7 +525,8 @@ err_out:
  * is fully consistent: ph_mbuf inside the mbuf pool and 32-B aligned, the mbuf's back-pointer
  * m_pkthdr == this pkthdr, and the mbuf ring slot CPU-owned. Otherwise it falls back to the index
  * (the old behaviour) and counts why. Invariant kept in BOTH modes: rx_ri[k] / mb[k]->skb is the
- * cluster of mbuf k, so the mode can be flipped at runtime at any moment (0644). Default 0 = T5-diag2.
+ * cluster of mbuf k, so the mode can be flipped at runtime at any moment (0644). Default 1 since T6c
+ * (it was 0 = T5-diag2 behaviour in T6/T6b).
  *   rx_follow_remap    : frames delivered from mbuf != idx (the bug, now handled)
  *   rx_follow_badptr   : ph_mbuf outside the pool / misaligned        (fallback to idx)
  *   rx_follow_disagree : m_pkthdr of that mbuf does not point back      (fallback to idx)
@@ -499,10 +560,13 @@ module_param_named(rx_follow_notowned, rtl819x_rx_follow_notowned, uint, 0444);
 
 /* Mode-1 fallback to the ring index: only if mb[idx] is CPU-owned (T6b I-1) AND its back-pointer
  * names this pkthdr (T6c, T6b review S-1). Anything else -> drop without touching an mbuf. */
-static inline uint32 rx_pick_fallback(uint32 idx, volatile uint32 *mr)
+static inline uint32 rx_pick_fallback(struct rtl_pktHdr *ph, uint32 idx, volatile uint32 *mr)
 {
+	/* T6d (T6c review S-1): also require m_len == ph_len. The re-arm zeroes m_len, so an mbuf
+	 * the switch did not fill for THIS frame (stale back-pointer equal to idx) fails here. */
 	if ((mr[idx] & DESC_OWNED_BIT) == DESC_RISC_OWNED &&
-	    READ_ONCE(RXMB(idx)->m_pkthdr) == RXPH_P(idx))
+	    READ_ONCE(RXMB(idx)->m_pkthdr) == RXPH_P(idx) &&
+	    READ_ONCE(RXMB(idx)->m_len) == READ_ONCE(ph->ph_len))
 		return idx;
 	rtl819x_rx_follow_drop++;
 	return RX_PICK_DROP;
@@ -513,18 +577,18 @@ static inline uint32 rx_pick_mbuf(struct rtl_pktHdr *ph, uint32 idx, volatile ui
 	u32 off, k;
 
 	if (!READ_ONCE(rx_follow_mbuf)) {
-		/* T6c (T6 review S-2): mode 0 also never touches a switch-owned mbuf. */
-		if (unlikely((mr[idx] & DESC_OWNED_BIT) == DESC_SWCORE_OWNED)) {
-			rtl819x_rx_follow_drop++;
-			return RX_PICK_DROP;
-		}
+		/* T6c (T6 review S-2): mode 0 also never touches a switch-owned mbuf.
+		 * T6d (T6c review S-2): same RETRY <= RX_FOLLOW_RETRY as mode 1 before the drop. */
+		if (unlikely((mr[idx] & DESC_OWNED_BIT) == DESC_SWCORE_OWNED))
+			goto notowned;
+		rx_follow_retries = 0;
 		return idx;
 	}
 	off = READ_ONCE(ph->ph_mbuf) - RXMB_P(0);
 	if (unlikely(off >= rxCnt * sizeof(struct rtl_mBuf) ||
 		     (off % sizeof(struct rtl_mBuf)))) {
 		rtl819x_rx_follow_badptr++;
-		return rx_pick_fallback(idx, mr);
+		return rx_pick_fallback(ph, idx, mr);
 	}
 	k = off / sizeof(struct rtl_mBuf);
 	if (likely(k == idx)) {
@@ -535,7 +599,7 @@ static inline uint32 rx_pick_mbuf(struct rtl_pktHdr *ph, uint32 idx, volatile ui
 	}
 	if (unlikely(READ_ONCE(RXMB(k)->m_pkthdr) != RXPH_P(idx))) {
 		rtl819x_rx_follow_disagree++;
-		return rx_pick_fallback(idx, mr);
+		return rx_pick_fallback(ph, idx, mr);
 	}
 	if (unlikely((mr[k] & DESC_OWNED_BIT) == DESC_SWCORE_OWNED))
 		goto notowned;
@@ -595,8 +659,11 @@ module_param_cb(rx_ring_occ, &rx_ring_occ_ops, NULL, 0444);
  * peek (single volatile read); a false negative just defers to the next IRQ. */
 int32 New_swNic_rxPending(void)
 {
-	volatile uint32 *rr = RXR();
+	volatile uint32 *rr;
 
+	if (unlikely(!READ_ONCE(swnic_ready)))	/* T6d I-1 */
+		return 0;
+	rr = RXR();
 	return (rr[rxCurr] & DESC_OWNED_BIT) == DESC_RISC_OWNED;
 }
 
@@ -605,6 +672,9 @@ int32 New_swNic_receive(rtl_nicRx_info *info, int retryCount)
 	unsigned long flags = 0;
 	volatile uint32 *rr, *mr;
 	int loops = 0;
+
+	if (unlikely(!READ_ONCE(swnic_ready)))	/* T6d I-1: rings freed by a failed re-init */
+		return RTL_NICRX_NULL;
 
 	SMP_LOCK_ETH_RECV(flags);
 	rr = RXR();
@@ -722,9 +792,24 @@ int32 New_swNic_receive(rtl_nicRx_info *info, int retryCount)
 		/* Allocate the replacement cluster before releasing this one. */
 		nbuf = alloc_rx_buf(&nskb, size_of_cluster, &ndma);
 		if (!nbuf) {
-			/* out of buffers: leave the frame, don't advance */
-			SMP_UNLOCK_ETH_RECV(flags);
-			return RTL_NICRX_NULL;
+			/*
+			 * T6d (audit W-2): out of buffers. The old code left the frame and did not
+			 * advance; rxPending() then saw the same CPU-owned slot and re-scheduled napi
+			 * forever (ksoftirqd spinning on GFP_ATOMIC) while the switch ran the rings
+			 * dry. Mainline pattern instead: drop THIS frame and re-arm the SAME cluster
+			 * (still mapped; never unmapped, never seen by the stack), then advance.
+			 */
+			dma_sync_single_for_device(swnic_dmadev, rx_ri[mbx].dma,
+						   size_of_cluster, DMA_FROM_DEVICE);
+			rtl819x_rx_oom_recycle++;
+			if (swnic_dev)
+				swnic_dev->stats.rx_dropped++;
+			mb->m_len = 0;
+			wmb();
+			mr[mbx] |= DESC_SWCORE_OWNED;
+			rr[idx] |= DESC_SWCORE_OWNED;
+			rxCurr = NEXT_IDX(idx, rxCnt);
+			continue;
 		}
 
 		/* Hand the received cluster up. */
@@ -862,6 +947,8 @@ static int32 _New_swNic_send(void *skb, void *output, uint32 len,
 	struct rtl_mBuf *mb;
 	uint32 idx = txCurr, next;
 
+	if (unlikely(!swnic_ready))		/* T6d I-1 */
+		return FAILED;
 	next = NEXT_IDX(idx, txCnt);
 	if (next == txDoneIdx)
 		return FAILED;			/* ring full */
@@ -968,6 +1055,9 @@ int32 New_swNic_txDone(int idx)
 	volatile uint32 *tr;
 	int loops = 0;
 
+	if (unlikely(!READ_ONCE(swnic_ready)))	/* T6d I-1 */
+		return 0;
+
 	SMP_LOCK_ETH_XMIT(flags);
 	tr = TXR();
 
@@ -1066,6 +1156,7 @@ void New_swNic_freeRings(void)
 {
 	uint32 j;
 
+	swnic_ready = false;	/* T6d I-1 */
 	New_swNic_freeRxBuf();
 
 	if (tx_ri) {

@@ -994,6 +994,7 @@ static void rtl819x_hang_work(struct work_struct *w)
 	uint32 rxcnt[NEW_NIC_MAX_RX_DESC_RING] = { 0 };
 	uint32 txcnt[NEW_NIC_MAX_TX_DESC_RING] = { 0 };
 	int mode = xchg(&fabric_reset_mode, 0);
+	int ret;
 
 	/* Spurious re-queue, or the device went down (ndo_stop) while this was
 	 * queued: rtl819x_eth_stop already ran napi_disable/rtl865x_down —
@@ -1041,7 +1042,25 @@ static void rtl819x_hang_work(struct work_struct *w)
 	if (mode >= 3)
 		rtl819x_fabric_full_reset();
 
-	New_swNic_init(rxcnt, txcnt, RTL819X_CLUSTER_SIZE);
+	/*
+	 * T6d (audit I-1): never restart DMA on rings the init could not build. On failure
+	 * New_swNic_init() has already freed the pools (swnic_ready = false, so poll/xmit/rxPending
+	 * see "empty"/"full"); the engine stays DOWN (rtl865x_down above), the TX queue stays
+	 * stopped, no hwnat/gw re-arm. napi and the timer still come back so that ndo_stop's
+	 * napi_disable/del_timer_sync stay balanced and a later fabric_reset (the guard's
+	 * rescue, or `echo 3`) retries the init from scratch (fresh GFP_KERNEL pools).
+	 * Since T6d a re-init re-uses the mapped RX clusters, so this path needs a genuine
+	 * failure (pool re-allocation after a previous failure, or a clobbered cluster).
+	 */
+	ret = New_swNic_init(rxcnt, txcnt, RTL819X_CLUSTER_SIZE);
+	if (ret) {
+		napi_enable(&priv->napi);
+		mod_timer(&priv->rx_timer, jiffies + RTL819X_WATCHDOG_INTERVAL);
+		mutex_unlock(&rtl865x_hal_lock);
+		pr_err("rtl819x: recovery level %d FAILED: ring init error %d, engine left DOWN (retry: echo 3 > /sys/module/rtl819x/parameters/fabric_reset)\n",
+		       mode, ret);
+		return;
+	}
 	rtl865x_start();
 
 	netif_wake_queue(priv->dev);
@@ -1417,7 +1436,19 @@ static netdev_tx_t rtl819x_eth_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	rtl_nicTx_info nicTx;
 	dma_addr_t dma;
-	unsigned int len = skb->len;
+	unsigned int len;
+
+	/*
+	 * T6d (audit I-4, Etherleak class): New_swNic_send() bumps a short frame's m_len/ph_len to
+	 * 64, but only skb->len bytes were ever mapped, so the switch DMA'd up to 60 B of stale
+	 * heap (outside the dma_map writeback) onto the wire after every ARP / TCP ACK / DHCP.
+	 * Pad the payload with zeroes to ETH_ZLEN first. skb_put_padto() frees the skb on failure.
+	 */
+	if (skb_put_padto(skb, ETH_ZLEN)) {
+		dev->stats.tx_dropped++;
+		return NETDEV_TX_OK;
+	}
+	len = skb->len;
 
 	pr_err_once("rtl819x DP: first TX (len=%u)\n", len);
 

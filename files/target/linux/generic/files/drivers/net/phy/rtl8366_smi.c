@@ -714,7 +714,7 @@ static ssize_t rtl8366_read_debugfs_vlan_mc(struct file *file,
 	int i, len = 0;
 	char *buf = smi->buf;
 
-	len += snprintf(buf + len, sizeof(smi->buf) - len,
+	len += scnprintf(buf + len, sizeof(smi->buf) - len,
 			"%2s %6s %4s %6s %6s %3s\n",
 			"id", "vid","prio", "member", "untag", "fid");
 
@@ -723,7 +723,7 @@ static ssize_t rtl8366_read_debugfs_vlan_mc(struct file *file,
 
 		smi->ops->get_vlan_mc(smi, i, &vlanmc);
 
-		len += snprintf(buf + len, sizeof(smi->buf) - len,
+		len += scnprintf(buf + len, sizeof(smi->buf) - len,
 				"%2d %6d %4d 0x%04x 0x%04x %3d\n",
 				i, vlanmc.vid, vlanmc.priority,
 				vlanmc.member, vlanmc.untag, vlanmc.fid);
@@ -745,12 +745,12 @@ static ssize_t rtl8366_read_debugfs_vlan_4k(struct file *file,
 	char *buf = smi->buf;
 
 	if (smi->dbg_vlan_4k_page >= RTL8366_VLAN4K_NUM_PAGES) {
-		len += snprintf(buf + len, sizeof(smi->buf) - len,
+		len += scnprintf(buf + len, sizeof(smi->buf) - len,
 				"invalid page: %u\n", smi->dbg_vlan_4k_page);
 		return simple_read_from_buffer(user_buf, count, ppos, buf, len);
 	}
 
-	len += snprintf(buf + len, sizeof(smi->buf) - len,
+	len += scnprintf(buf + len, sizeof(smi->buf) - len,
 			"%4s %6s %6s %3s\n",
 			"vid", "member", "untag", "fid");
 
@@ -760,7 +760,7 @@ static ssize_t rtl8366_read_debugfs_vlan_4k(struct file *file,
 
 		smi->ops->get_vlan_4k(smi, offset + i, &vlan4k);
 
-		len += snprintf(buf + len, sizeof(smi->buf) - len,
+		len += scnprintf(buf + len, sizeof(smi->buf) - len,
 				"%4d 0x%04x 0x%04x %3d\n",
 				vlan4k.vid, vlan4k.member,
 				vlan4k.untag, vlan4k.fid);
@@ -778,7 +778,7 @@ static ssize_t rtl8366_read_debugfs_pvid(struct file *file,
 	int len = 0;
 	int i;
 
-	len += snprintf(buf + len, sizeof(smi->buf) - len, "%4s %4s\n",
+	len += scnprintf(buf + len, sizeof(smi->buf) - len, "%4s %4s\n",
 			"port", "pvid");
 
 	for (i = 0; i < smi->num_ports; i++) {
@@ -787,10 +787,10 @@ static ssize_t rtl8366_read_debugfs_pvid(struct file *file,
 
 		err = rtl8366_get_pvid(smi, i, &pvid);
 		if (err)
-			len += snprintf(buf + len, sizeof(smi->buf) - len,
+			len += scnprintf(buf + len, sizeof(smi->buf) - len,
 				"%4d error\n", i);
 		else
-			len += snprintf(buf + len, sizeof(smi->buf) - len,
+			len += scnprintf(buf + len, sizeof(smi->buf) - len,
 				"%4d %4d\n", i, pvid);
 	}
 
@@ -810,12 +810,12 @@ static ssize_t rtl8366_read_debugfs_reg(struct file *file,
 
 	err = rtl8366_smi_read_reg(smi, reg, &t);
 	if (err) {
-		len += snprintf(buf, sizeof(smi->buf),
+		len += scnprintf(buf, sizeof(smi->buf),
 				"Read failed (reg: 0x%04x)\n", reg);
 		return simple_read_from_buffer(user_buf, count, ppos, buf, len);
 	}
 
-	len += snprintf(buf, sizeof(smi->buf), "reg = 0x%04x, val = 0x%04x\n",
+	len += scnprintf(buf, sizeof(smi->buf), "reg = 0x%04x, val = 0x%04x\n",
 			reg, t);
 
 	return simple_read_from_buffer(user_buf, count, ppos, buf, len);
@@ -865,34 +865,34 @@ static ssize_t rtl8366_read_debugfs_mibs(struct file *file,
 	int i, j, len = 0;
 	char *buf = smi->buf;
 
-	len += snprintf(buf + len, sizeof(smi->buf) - len, "%-36s",
+	len += scnprintf(buf + len, sizeof(smi->buf) - len, "%-36s",
 			"Counter");
 
 	for (i = 0; i < smi->num_ports; i++) {
 		char port_buf[10];
 
 		snprintf(port_buf, sizeof(port_buf), "Port %d", i);
-		len += snprintf(buf + len, sizeof(smi->buf) - len, " %12s",
+		len += scnprintf(buf + len, sizeof(smi->buf) - len, " %12s",
 				port_buf);
 	}
-	len += snprintf(buf + len, sizeof(smi->buf) - len, "\n");
+	len += scnprintf(buf + len, sizeof(smi->buf) - len, "\n");
 
 	for (i = 0; i < smi->num_mib_counters; i++) {
-		len += snprintf(buf + len, sizeof(smi->buf) - len, "%-36s ",
+		len += scnprintf(buf + len, sizeof(smi->buf) - len, "%-36s ",
 				smi->mib_counters[i].name);
 		for (j = 0; j < smi->num_ports; j++) {
 			unsigned long long counter = 0;
 
 			if (!smi->ops->get_mib_counter(smi, i, j, &counter))
-				len += snprintf(buf + len,
+				len += scnprintf(buf + len,
 						sizeof(smi->buf) - len,
 						"%12llu ", counter);
 			else
-				len += snprintf(buf + len,
+				len += scnprintf(buf + len,
 						sizeof(smi->buf) - len,
 						"%12s ", "error");
 		}
-		len += snprintf(buf + len, sizeof(smi->buf) - len, "\n");
+		len += scnprintf(buf + len, sizeof(smi->buf) - len, "\n");
 	}
 
 	return simple_read_from_buffer(user_buf, count, ppos, buf, len);
@@ -1113,19 +1113,19 @@ int rtl8366_sw_get_port_mib(struct switch_dev *dev,
 	if (val->port_vlan >= smi->num_ports)
 		return -EINVAL;
 
-	len += snprintf(buf + len, sizeof(smi->buf) - len,
+	len += scnprintf(buf + len, sizeof(smi->buf) - len,
 			"Port %d MIB counters\n",
 			val->port_vlan);
 
 	for (i = 0; i < smi->num_mib_counters; ++i) {
-		len += snprintf(buf + len, sizeof(smi->buf) - len,
+		len += scnprintf(buf + len, sizeof(smi->buf) - len,
 				"%-36s: ", smi->mib_counters[i].name);
 		if (!smi->ops->get_mib_counter(smi, i, val->port_vlan,
 					       &counter))
-			len += snprintf(buf + len, sizeof(smi->buf) - len,
+			len += scnprintf(buf + len, sizeof(smi->buf) - len,
 					"%llu\n", counter);
 		else
-			len += snprintf(buf + len, sizeof(smi->buf) - len,
+			len += scnprintf(buf + len, sizeof(smi->buf) - len,
 					"%s\n", "error");
 	}
 
@@ -1182,18 +1182,18 @@ int rtl8366_sw_get_vlan_info(struct switch_dev *dev,
 	if (err)
 		return err;
 
-	len += snprintf(buf + len, sizeof(smi->buf) - len,
+	len += scnprintf(buf + len, sizeof(smi->buf) - len,
 			"VLAN %d: Ports: '", vlan4k.vid);
 
 	for (i = 0; i < smi->num_ports; i++) {
 		if (!(vlan4k.member & (1 << i)))
 			continue;
 
-		len += snprintf(buf + len, sizeof(smi->buf) - len, "%d%s", i,
+		len += scnprintf(buf + len, sizeof(smi->buf) - len, "%d%s", i,
 				(vlan4k.untag & (1 << i)) ? "" : "t");
 	}
 
-	len += snprintf(buf + len, sizeof(smi->buf) - len,
+	len += scnprintf(buf + len, sizeof(smi->buf) - len,
 			"', members=%04x, untag=%04x, fid=%u",
 			vlan4k.member, vlan4k.untag, vlan4k.fid);
 

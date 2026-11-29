@@ -21,6 +21,7 @@
 #include <linux/uaccess.h>	/* copy_from_user (l2flush write handler) */
 #include <linux/capability.h>
 #include <linux/sched.h>	/* cond_resched */
+#include <linux/of.h>		/* T6d W-8: of_machine_is_compatible (DIR-846 gate) */
 
 #include "rtl819x_regs.h"
 #include "rtl865x_asichal.h"
@@ -1923,7 +1924,16 @@ static const struct file_operations l2flush_fops = {
 
 static int __init rtl865x_asichal_init(void)
 {
-	proc_create("rtl865x_gw", 0444, NULL, &gw_proc_fops);
+	/*
+	 * T6d (audit W-8): on the DIR-846 /proc/rtl865x_gw is NOT created. Opening it runs gw_prog()
+	 * (programs the L3/L4 tables, freezes L2 aging) and its dump honours regdump_base/n, which
+	 * reads ANY KSEG1 address unchecked (bus error/oops) — so a `grep -r /proc`, collectd or LuCI
+	 * stat probe could reprogram or crash the box. Nothing on the 846 uses it: dir842-asic is
+	 * gated to the DIR-842 board, and level-3 recovery re-arms in-kernel (rtl865x_gw_rearm, with
+	 * fabric_gw_rearm forced 0 on the 846). Revisit when the WAN/HW-NAT work needs gw_prog.
+	 */
+	if (!of_machine_is_compatible("dlink,dir-846-a1"))
+		proc_create("rtl865x_gw", 0444, NULL, &gw_proc_fops);
 	proc_create("rtl865x_dump", 0444, NULL, &gw_dump_fops);
 	proc_create("rtl865x_napt", 0444, NULL, &napt_scan_fops);
 	proc_create("rtl865x_fabric", 0444, NULL, &fabric_fops);
