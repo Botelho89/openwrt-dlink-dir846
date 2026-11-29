@@ -998,6 +998,16 @@ static unsigned long fabric_retry_at;
 static unsigned int fabric_retry_backoff = 5;	/* seconds */
 static u32 rtl819x_rx_init_fail;
 module_param_named(rx_init_fail, rtl819x_rx_init_fail, uint, 0444);
+/*
+ * T6f (T6e review I-2): fault injection to exercise the failure path on the box. N > 0 makes the next N
+ * recovery re-inits (hang_work only; never ndo_open) fail the way a real one does: the rings are torn down
+ * (New_swNic_freeRings: swnic_ready = false, pools freed) and the init is reported as -ENOMEM. Each injected
+ * failure decrements it. Default 0 = no effect. Use with the guard running; the retry (5 s, 10 s, ...) must
+ * bring the LAN back by itself once it reaches 0. Counted in rx_init_fail like a real failure.
+ */
+static int rx_init_fail_inject;
+module_param(rx_init_fail_inject, int, 0644);
+MODULE_PARM_DESC(rx_init_fail_inject, "T6f: make the next N recovery re-inits fail (test of the retry path; 0 = off)");
 
 static void rtl819x_hang_work(struct work_struct *w)
 {
@@ -1066,7 +1076,16 @@ static void rtl819x_hang_work(struct work_struct *w)
 	 * path needs a genuine failure (pool re-allocation after a previous failure, or a cluster
 	 * that fails rx_cluster_reusable()).
 	 */
-	ret = New_swNic_init(rxcnt, txcnt, RTL819X_CLUSTER_SIZE);
+	if (unlikely(READ_ONCE(rx_init_fail_inject) > 0)) {
+		/* T6f I-2: injected failure = same end state as a real one (engine down, rings freed). */
+		rx_init_fail_inject--;
+		New_swNic_freeRings();
+		ret = -ENOMEM;
+		pr_err("rtl819x: recovery level %d: INJECTED ring init failure (rx_init_fail_inject now %d)\n",
+		       mode, rx_init_fail_inject);
+	} else {
+		ret = New_swNic_init(rxcnt, txcnt, RTL819X_CLUSTER_SIZE);
+	}
 	if (ret) {
 		rtl819x_rx_init_fail++;
 		WRITE_ONCE(fabric_retry_at, jiffies + fabric_retry_backoff * HZ);
@@ -1640,6 +1659,10 @@ static int rtl819x_eth_stop(struct net_device *dev)
 	/* T4 (revisão S-1): a tick that ran between the two calls above may have
 	 * re-queued the work; with the timer now dead, this second cancel is final. */
 	cancel_work_sync(&priv->hang_work);
+	/* T6f (T6e review S-2): a pending retry / grown back-off must not leak into the next open
+	 * (one extra level 3 on the 846, an unexpected one on the 842). The timer is dead here. */
+	WRITE_ONCE(fabric_retry_pending, false);
+	fabric_retry_backoff = 5;
 	napi_disable(&priv->napi);
 	rtl865x_down();
 	free_irq(priv->irq, dev);

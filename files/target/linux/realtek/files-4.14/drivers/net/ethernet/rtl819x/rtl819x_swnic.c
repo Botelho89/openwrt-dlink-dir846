@@ -369,6 +369,8 @@ int32 New_swNic_init(uint32 userNeedRxPkthdrRingCnt[NEW_NIC_MAX_RX_DESC_RING],
 {
 	volatile uint32 *rr, *mr, *tr;
 	uint32 j;
+	/* T6f (T6e review S-1): read the A/B switch ONCE per init (it was read per slot). */
+	const int reuse_en = READ_ONCE(rx_init_reuse_en);
 
 	BUILD_BUG_ON(sizeof(struct rtl_pktHdr) != 32);
 	BUILD_BUG_ON(sizeof(struct rtl_mBuf) != 32);
@@ -469,7 +471,7 @@ int32 New_swNic_init(uint32 userNeedRxPkthdrRingCnt[NEW_NIC_MAX_RX_DESC_RING],
 		 * them, this is belt-and-braces). Invariant kept: rx_ri[j] = cluster of mbuf j.
 		 * A clobbered shinfo (rx_cluster_shinfo_sane) is not trusted: freed and replaced.
 		 */
-		if (rx_ri[j].skb && rx_ri[j].dma && READ_ONCE(rx_init_reuse_en)) {
+		if (rx_ri[j].skb && rx_ri[j].dma && reuse_en) {
 			struct sk_buff *old = (struct sk_buff *)(uintptr_t)rx_ri[j].skb;
 
 			if (rx_cluster_reusable(old, j)) {
