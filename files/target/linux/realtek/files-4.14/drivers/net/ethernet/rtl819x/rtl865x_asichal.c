@@ -1944,7 +1944,8 @@ static int __init rtl865x_asichal_init(void)
 	 * that silently reinstates the permanent stale-row blackhole. Any monitoring
 	 * agent or idle `grep -r /proc` will do it. Use /proc/rtl865x_dump, which is
 	 * genuinely read-only, for inspection. Gating gw_prog on role belongs here
-	 * eventually; documenting it is the interim. */
+	 * eventually; documenting it is the interim. (T6d: on the DIR-846 the file is not
+	 * created at all, see above; the DIR-842 keeps it for dir842-asic.) */
 	pr_info("rtl865x asic-hal: /proc/rtl865x_{gw,napt,fabric} ready (M6.6)\n");
 	return 0;
 }

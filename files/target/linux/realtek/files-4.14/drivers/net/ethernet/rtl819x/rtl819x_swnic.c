@@ -257,6 +257,46 @@ module_param_named(rx_oom_recycle, rtl819x_rx_oom_recycle, uint, 0444);
 /* T6d (audit I-1): RX clusters re-used (not freed + re-allocated) by a re-init. */
 u32 rtl819x_rx_init_reuse;
 module_param_named(rx_init_reuse, rtl819x_rx_init_reuse, uint, 0444);
+/* T6e (T6d review I-1): A/B switch for the re-use, 0644, default 1 (= T6d). 0 = the T6c behaviour
+ * (free + re-allocate every RX cluster at each re-init). Read once per init, with the engine stopped. */
+static int rx_init_reuse_en = 1;
+module_param(rx_init_reuse_en, int, 0644);
+MODULE_PARM_DESC(rx_init_reuse_en, "T6e: 1 = a ring re-init re-uses the mapped RX clusters (T6d), 0 = free and re-allocate them (T6c)");
+/* T6e (T6d review S-1): clusters NOT re-used because they failed the extra checks (freed + replaced). */
+u32 rtl819x_rx_init_reuse_reject;
+module_param_named(rx_init_reuse_reject, rtl819x_rx_init_reuse_reject, uint, 0444);
+/*
+ * T6e (audit W-3): hot-path console traces are OFF by default. The console is a synchronous 38400-baud
+ * UART: each line costs ~25 ms with IRQs off (the port lock is irqsave), i.e. ~330 frames at 12.8 kpps,
+ * more than the 256-slot ring. 1 = the old traces ("swnic rx#" first 40 frames, "isr#" every 2048
+ * IRQs, "DP: poll#" heartbeat every 1024 polls, "PRESSURE" rate-limited). Runtime 0644; dmesg only
+ * needs them for bring-up. The counters in /sys/module/rtl819x/parameters stay authoritative.
+ */
+int rtl819x_dp_trace;
+module_param_named(dp_trace, rtl819x_dp_trace, int, 0644);
+MODULE_PARM_DESC(dp_trace, "T6e: 1 = old hot-path console traces (rx#/isr#/poll#/PRESSURE), 0 = off (default)");
+
+/* T6e (T6d review I-2): lets the eth poll avoid waking the TX queue / re-arming the NIC IRQ while a
+ * failed re-init left the engine down (rings freed). */
+bool New_swNic_ready(void)
+{
+	return READ_ONCE(swnic_ready);
+}
+
+/*
+ * T6e (T6d review S-1): a cluster is re-used only if it is exactly as alloc_rx_buf() left it: never
+ * handed to the stack (len 0, data at the netdev_alloc_skb headroom), sole owner of the skb and of
+ * its data, and a pristine shinfo. rx_cluster_shinfo_sane() alone looked at nr_frags/frag_list only.
+ */
+static bool rx_cluster_reusable(struct sk_buff *skb, uint32 j)
+{
+	if (!rx_cluster_shinfo_sane(skb, j))
+		return false;
+	return skb->len == 0 && skb->data_len == 0 &&
+	       skb->data == skb->head + NET_SKB_PAD &&
+	       refcount_read(&skb->users) == 1 &&
+	       atomic_read(&skb_shinfo(skb)->dataref) == 1;
+}
 
 /* Element accessors: struct via uncached virt, phys via bus base. */
 static inline struct rtl_pktHdr *RXPH(uint32 i)
@@ -378,7 +418,10 @@ int32 New_swNic_init(uint32 userNeedRxPkthdrRingCnt[NEW_NIC_MAX_RX_DESC_RING],
 		/* T6d (audit W-6): a re-init (recovery levels 1-3, and the level 3 queued by every
 		 * open on the 846) used to zero tx_ri[j].skb below without unmapping/freeing it,
 		 * leaking every frame still queued for TX. The engine is stopped here (rtl865x_down
-		 * ran before), and TX DMA only READS the buffer, so freeing cannot corrupt memory. */
+		 * ran before), and TX DMA only READS the buffer, so freeing cannot corrupt memory.
+		 * T6e (T6d review S-2): it can still put a few bytes of the freed (and re-used) page on
+		 * the wire if a TX burst were in flight (audit I-3: no wait for DMA idle yet). Levels 2/3
+		 * pulse SOFTRST/FULL_RST before this, so the window is level 1 only. */
 		if (tx_ri[j].skb) {
 			struct sk_buff *stale = (struct sk_buff *)(uintptr_t)tx_ri[j].skb;
 
@@ -426,10 +469,10 @@ int32 New_swNic_init(uint32 userNeedRxPkthdrRingCnt[NEW_NIC_MAX_RX_DESC_RING],
 		 * them, this is belt-and-braces). Invariant kept: rx_ri[j] = cluster of mbuf j.
 		 * A clobbered shinfo (rx_cluster_shinfo_sane) is not trusted: freed and replaced.
 		 */
-		if (rx_ri[j].skb && rx_ri[j].dma) {
+		if (rx_ri[j].skb && rx_ri[j].dma && READ_ONCE(rx_init_reuse_en)) {
 			struct sk_buff *old = (struct sk_buff *)(uintptr_t)rx_ri[j].skb;
 
-			if (rx_cluster_shinfo_sane(old, j)) {
+			if (rx_cluster_reusable(old, j)) {
 				dma_sync_single_for_device(swnic_dmadev, rx_ri[j].dma,
 							   size_of_cluster, DMA_FROM_DEVICE);
 				skb = old;
@@ -438,6 +481,7 @@ int32 New_swNic_init(uint32 userNeedRxPkthdrRingCnt[NEW_NIC_MAX_RX_DESC_RING],
 				rtl819x_rx_init_reuse++;
 				goto have_buf;
 			}
+			rtl819x_rx_init_reuse_reject++;	/* T6e S-1: falls through to free + re-allocate */
 		}
 
 		/* free any stale cluster from a prior init without free */
@@ -578,7 +622,9 @@ static inline uint32 rx_pick_mbuf(struct rtl_pktHdr *ph, uint32 idx, volatile ui
 
 	if (!READ_ONCE(rx_follow_mbuf)) {
 		/* T6c (T6 review S-2): mode 0 also never touches a switch-owned mbuf.
-		 * T6d (T6c review S-2): same RETRY <= RX_FOLLOW_RETRY as mode 1 before the drop. */
+		 * T6d (T6c review S-2): same RETRY <= RX_FOLLOW_RETRY as mode 1 before the drop.
+		 * (So since T6d rx_follow_notowned also grows in mode 0; after a revert to mode 0 on a
+		 * skewed ring it grows by construction, like rx_follow_drop — T6d review S-4.) */
 		if (unlikely((mr[idx] & DESC_OWNED_BIT) == DESC_SWCORE_OWNED))
 			goto notowned;
 		rx_follow_retries = 0;
@@ -720,7 +766,7 @@ int32 New_swNic_receive(rtl_nicRx_info *info, int retryCount)
 
 		{
 			static int rxt;
-			if (rxt < 40) {
+			if (unlikely(rtl819x_dp_trace) && rxt < 40) {	/* T6e W-3 */
 				rxt++;
 				pr_err("swnic rx#%d idx=%u ph_len=%u port=%02x vid=%u reason=%04x mlen=%u\n",
 				       rxt, idx, ph->ph_len, ph->ph_portlist,

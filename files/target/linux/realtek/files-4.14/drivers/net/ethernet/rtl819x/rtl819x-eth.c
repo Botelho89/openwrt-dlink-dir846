@@ -853,7 +853,7 @@ static irqreturn_t rtl819x_eth_isr(int irq, void *dev_id)
 	u32 status;
 
 	status = readl(priv->base + R_CPUIISR);
-	{ static u32 isr_n; if (!(isr_n++ & 0x7ff)) pr_info("rtl819x isr#%u st=%08x\n", isr_n, status); }
+	{ static u32 isr_n; if (unlikely(rtl819x_dp_trace) && !(isr_n++ & 0x7ff)) pr_info("rtl819x isr#%u st=%08x\n", isr_n, status); }	/* T6e W-3: hardirq, off by default */
 
 	/*
 	 * Mask at BOTH the CPU-iface (CPUIIMR) AND the global controller
@@ -987,6 +987,18 @@ static bool rtl819x_open_full_reset_on(void)
 
 static int fabric_reset_mode;	/* latched ladder level for the queued hang_work */
 
+/*
+ * T6e (T6d review I-2): automatic retry after a failed ring re-init. hang_work arms it; the watchdog
+ * tick (rtl819x_hang_check) fires a level 3 when it is due. Back-off 5 s, doubling up to 60 s, reset on
+ * the next successful recovery. Without this the engine stayed DOWN until the guard or a manual
+ * `echo 3` (no RX = no FCS samples = the automatic detector never fires). Counted in rx_init_fail.
+ */
+static bool fabric_retry_pending;
+static unsigned long fabric_retry_at;
+static unsigned int fabric_retry_backoff = 5;	/* seconds */
+static u32 rtl819x_rx_init_fail;
+module_param_named(rx_init_fail, rtl819x_rx_init_fail, uint, 0444);
+
 static void rtl819x_hang_work(struct work_struct *w)
 {
 	struct rtl819x_eth_priv *priv =
@@ -1045,22 +1057,31 @@ static void rtl819x_hang_work(struct work_struct *w)
 	/*
 	 * T6d (audit I-1): never restart DMA on rings the init could not build. On failure
 	 * New_swNic_init() has already freed the pools (swnic_ready = false, so poll/xmit/rxPending
-	 * see "empty"/"full"); the engine stays DOWN (rtl865x_down above), the TX queue stays
-	 * stopped, no hwnat/gw re-arm. napi and the timer still come back so that ndo_stop's
-	 * napi_disable/del_timer_sync stay balanced and a later fabric_reset (the guard's
-	 * rescue, or `echo 3`) retries the init from scratch (fresh GFP_KERNEL pools).
-	 * Since T6d a re-init re-uses the mapped RX clusters, so this path needs a genuine
-	 * failure (pool re-allocation after a previous failure, or a clobbered cluster).
+	 * see "empty"/"full"); the engine stays DOWN (rtl865x_down above), no hwnat/gw re-arm.
+	 * napi and the timer still come back so that ndo_stop's napi_disable/del_timer_sync stay
+	 * balanced. T6e (T6d review I-2, comment fixes): the poll no longer wakes the TX queue nor
+	 * re-arms the NIC IRQ while !New_swNic_ready(), and a level 3 retry is armed with back-off
+	 * (rtl819x_hang_check); the retry re-allocates the pools (GFP_KERNEL) and the RX clusters
+	 * (netdev_alloc_skb, atomic). Since T6d a re-init re-uses the mapped RX clusters, so this
+	 * path needs a genuine failure (pool re-allocation after a previous failure, or a cluster
+	 * that fails rx_cluster_reusable()).
 	 */
 	ret = New_swNic_init(rxcnt, txcnt, RTL819X_CLUSTER_SIZE);
 	if (ret) {
+		rtl819x_rx_init_fail++;
+		WRITE_ONCE(fabric_retry_at, jiffies + fabric_retry_backoff * HZ);
+		WRITE_ONCE(fabric_retry_pending, true);
 		napi_enable(&priv->napi);
 		mod_timer(&priv->rx_timer, jiffies + RTL819X_WATCHDOG_INTERVAL);
 		mutex_unlock(&rtl865x_hal_lock);
-		pr_err("rtl819x: recovery level %d FAILED: ring init error %d, engine left DOWN (retry: echo 3 > /sys/module/rtl819x/parameters/fabric_reset)\n",
-		       mode, ret);
+		pr_err("rtl819x: recovery level %d FAILED: ring init error %d, engine left DOWN, level 3 retry in %u s\n",
+		       mode, ret, fabric_retry_backoff);
+		if (fabric_retry_backoff < 60)
+			fabric_retry_backoff = min(fabric_retry_backoff * 2, 60u);
 		return;
 	}
+	WRITE_ONCE(fabric_retry_pending, false);
+	fabric_retry_backoff = 5;
 	rtl865x_start();
 
 	netif_wake_queue(priv->dev);
@@ -1116,6 +1137,15 @@ static void rtl819x_hang_check(struct rtl819x_eth_priv *priv)
 	if (unlikely(fabric_reset)) {
 		fabric_reset_mode = fabric_reset;
 		fabric_reset = 0;
+		schedule_work(&priv->hang_work);
+	}
+
+	/* T6e (T6d review I-2): due retry after a failed re-init -> level 3 (only "goes up"). */
+	if (unlikely(READ_ONCE(fabric_retry_pending)) &&
+	    time_after_eq(jiffies, READ_ONCE(fabric_retry_at))) {
+		WRITE_ONCE(fabric_retry_pending, false);
+		if (fabric_reset_mode < 3)
+			fabric_reset_mode = 3;
 		schedule_work(&priv->hang_work);
 	}
 
@@ -1322,7 +1352,9 @@ static int rtl819x_eth_poll(struct napi_struct *napi, int budget)
 
 	/* Reclaim finished Tx descriptors and unblock the queue. */
 	New_swNic_txDone(0);
-	if (netif_queue_stopped(dev))
+	/* T6e (T6d review I-2): never wake the queue while a failed re-init left the rings freed
+	 * (xmit would map/unmap and bounce NETDEV_TX_BUSY every tick). */
+	if (netif_queue_stopped(dev) && New_swNic_ready())
 		netif_wake_queue(dev);
 
 	while (rx_done < budget) {
@@ -1372,6 +1404,11 @@ static int rtl819x_eth_poll(struct napi_struct *napi, int budget)
 	 * + CP0 IP4). */
 	if (rx_done < budget) {
 		napi_complete_done(napi, rx_done);
+		/* T6e (T6d review: "não verificado"): with the engine left DOWN by a failed re-init, do
+		 * not re-open CPUIIMR/GIMR/IP4 — rtl865x_down() masked them; the timer keeps polling and
+		 * the retry (rtl819x_hang_check) restarts the engine. */
+		if (unlikely(!New_swNic_ready()))
+			return rx_done;
 		REG32(CPUIISR) = REG32(CPUIISR);
 		REG32(CPUIIMR) = NIC_IIMR;
 		REG32(GIMR) |= BSP_SW_IE;
@@ -1411,7 +1448,9 @@ static int rtl819x_eth_poll(struct napi_struct *napi, int budget)
 		/* Descriptor-pool watch: log if the shared pool is filling (USEDDSC)
 		 * or has latched a run-out (DSCRUNOUT) - the large-frame drop
 		 * signature - as well as the periodic liveness heartbeat. */
-		if (pressure)
+		if (!rtl819x_dp_trace)
+			;	/* T6e W-3: heartbeat/PRESSURE only with dp_trace=1 (synchronous UART) */
+		else if (pressure)
 			/* ★ Rate-limited, and it must stay that way. `pressure` is true
 			 * on EVERY poll while the pool is full, and printk to a serial
 			 * console is synchronous. Unthrottled this measured 37.7 lines/s
@@ -1540,8 +1579,8 @@ static int rtl819x_eth_open(struct net_device *dev)
 	napi_enable(&priv->napi);
 	/* rtl865x_start() drives the TLU command interface (VLAN/PVID writes) and RMWs
 	 * MSCR — hold the HAL lock so it can't interleave with a concurrent gw_prog
-	 * (rc.local backgrounds `cat /proc/rtl865x_gw` ~6 s into boot, racing netifd's
-	 * ifup on slow boots) or the /proc scanners. An interleave could commit a
+	 * (on the DIR-842 the dir842-asic init script runs `cat /proc/rtl865x_gw` early in boot,
+	 * racing netifd's ifup on slow boots; absent on the DIR-846 since T6d) or the /proc scanners. An interleave could commit a
 	 * mixed table entry or lose gw_prog's MSCR EN_L3|EN_L4 bits (silent NAT death). */
 	mutex_lock(&rtl865x_hal_lock);
 	rtl865x_start();
@@ -1561,7 +1600,8 @@ static int rtl819x_eth_open(struct net_device *dev)
 
 	/* M6.6 Phase 3: arm conntrack HW-NAT offload now the datapath is up (no-op
 	 * unless rtl819x.hwnat=1). The static ASIC gateway scaffolding is programmed
-	 * separately by rc.local's `cat /proc/rtl865x_gw`. */
+	 * separately by the DIR-842 init script dir842-asic (`cat /proc/rtl865x_gw`; T6e S-3: not
+	 * rc.local, and on the DIR-846 that file does not exist since T6d — level 3 re-arms in-kernel). */
 	rtl819x_hwnat_start(dev);
 
 	/* DIR-846 T4: see open_full_reset. Same latch + work as the manual

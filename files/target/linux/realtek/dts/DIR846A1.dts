@@ -23,7 +23,11 @@
 	};
 
 	chosen {
-		bootargs = "console=ttyS0,38400";
+		/* T6e (audit W-3): loglevel=3 = only EMERG/ALERT/CRIT reach the UART. The 8250 console is
+		 * synchronous at 38400 baud with IRQs off (~25 ms/line): every pr_err (bring-up lines of
+		 * each level-3 recovery, diagnostics) stalled RX. The UART is unusable on this box anyway
+		 * (docs/uart.md); dmesg keeps everything. `dmesg -n 8` restores it at runtime. */
+		bootargs = "console=ttyS0,38400 loglevel=3";
 	};
 
 	gpio-keys-polled {
