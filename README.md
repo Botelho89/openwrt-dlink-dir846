@@ -1,5 +1,7 @@
 # openwrt-dlink-dir842-r1
 
+> **🔀 Fork com suporte ao D-Link DIR-846 A1 (branch `dir846`): veja [`DIR846.md`](DIR846.md).** O restante deste README é o do projeto original, sobre o DIR-842 R1.
+
 <p align="center"><img src="docs/photos/front.jpg" alt="D-Link DIR-842 R1 running OpenWrt" width="640"></p>
 
 Mainline-style OpenWrt for the **D-Link DIR-842 rev R1** (RealTek **RTL8197F** SoC).
