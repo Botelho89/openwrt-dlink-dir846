@@ -986,11 +986,14 @@ static bool rtl819x_is_dir846(void)
  * the PC: p1 in +50, p4 out +0). Cause: in CPU-tag mode (0x121a=0x02b9) ph_portlist is the 8367S DESTINATION
  * PORT MASK (the stock firmware drives jacks 0-4 as ASIC ports, docs/porte.md:53) and xmit sent 0x3F = every jack,
  * bypassing the VLAN table. RX ph_portlist uses the same physical numbering (pid_dump: PC = port 1, WAN = port 4).
- * tx_vlan_portmask: -1 = auto (ON only on the DIR-846, default), 0 = off (old 0x3F), 1 = on. When on, the
- * destination mask follows the 802.1Q VID: VID 1 (WAN, eth0.1) -> tx_mask_wan, anything else -> tx_mask_lan.
- * Runtime 0644: `echo 0 > /sys/module/rtl819x/parameters/tx_vlan_portmask` restores the old behaviour at once.
+ * tx_vlan_portmask: 0 = off (old 0x3F, DEFAULT in T7), 1 = on, -1 = auto (on only on the DIR-846). When on, the
+ * destination mask follows the 802.1Q VID: VID 1 (WAN, eth0.1) -> tx_mask_wan, VID 2 (LAN, eth0.2, and untagged
+ * bare eth0, which xmit maps to VID 2) -> tx_mask_lan, any other VID -> DROPPED (tx_mask_drop; never a wide mask).
+ * Default OFF because only the RX numbering is proven (pid_dump): if the TX bits were SoC switch-core ports
+ * (bit 0 = the RGMII trunk) instead of 8367S jacks, 0x10 would black-hole the WAN. 0x0f contains bit 0 in both
+ * readings, so the LAN (and SSH) survives the A/B either way. Runtime 0644, A/B: `echo 1` / `echo 0`.
  */
-static int tx_vlan_portmask = -1;
+static int tx_vlan_portmask;
 module_param(tx_vlan_portmask, int, 0644);
 MODULE_PARM_DESC(tx_vlan_portmask, "T7: TX destination port mask by VLAN (-1 = auto: DIR-846 only, 0 = off: all jacks 0x3F, 1 = on)");
 static int tx_mask_lan = 0x0f;		/* 8367S ports 0-3 = LAN jacks */
@@ -1003,6 +1006,8 @@ static bool rtl819x_board_dir846;	/* cached at probe: no OF string compare per f
 static u32 rtl819x_tx_mask_hits_lan, rtl819x_tx_mask_hits_wan;
 module_param_named(tx_mask_hits_lan, rtl819x_tx_mask_hits_lan, uint, 0444);
 module_param_named(tx_mask_hits_wan, rtl819x_tx_mask_hits_wan, uint, 0444);
+static u32 rtl819x_tx_mask_drop;
+module_param_named(tx_mask_drop, rtl819x_tx_mask_drop, uint, 0444);
 
 static inline bool rtl819x_tx_vlan_portmask_on(void)
 {
@@ -1589,9 +1594,19 @@ static netdev_tx_t rtl819x_eth_xmit(struct sk_buff *skb, struct net_device *dev)
 		if (nicTx.vid == 1) {
 			nicTx.portlist = READ_ONCE(tx_mask_wan) & 0x3f;
 			rtl819x_tx_mask_hits_wan++;
-		} else {
+		} else if (nicTx.vid == 2) {
 			nicTx.portlist = READ_ONCE(tx_mask_lan) & 0x3f;
 			rtl819x_tx_mask_hits_lan++;
+		} else {
+			nicTx.portlist = 0;
+		}
+		if (!nicTx.portlist) {
+			/* T7: unknown VID (or a zero mask) is dropped, never sent to every jack. */
+			dma_unmap_single(dev->dev.parent, dma, len, DMA_TO_DEVICE);
+			dev_kfree_skb_any(skb);
+			dev->stats.tx_dropped++;
+			rtl819x_tx_mask_drop++;
+			return NETDEV_TX_OK;
 		}
 	}
 	nicTx.flags = 0;	/* direct-TX: swnic adds PKTHDR_USED_8197F|PKT_OUTGOING */
