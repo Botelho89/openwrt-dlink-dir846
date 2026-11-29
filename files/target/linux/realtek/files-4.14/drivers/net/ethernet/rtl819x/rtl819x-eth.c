@@ -978,6 +978,39 @@ static bool rtl819x_is_dir846(void)
 	return of_machine_is_compatible("dlink,dir-846-a1");
 }
 
+/*
+ * T7 (DIR-846 WAN, 2026-11-29, measured with the home router on the WAN jack — logs/2026-11-29_t6f_grav/wan_*):
+ * every frame the CPU transmitted left through ALL RTL8367S ports, the WAN jack included. ARP the router sent on
+ * br-lan: port 1 +15 and port 4 (WAN) +15 (baseline 0/0); unicast since boot p1 out 267295 / p4 out 267281 frames
+ * (the LAN iperf load landed on the home router). Frames that ENTER a LAN jack stay in VLAN 2 (UDP broadcast from
+ * the PC: p1 in +50, p4 out +0). Cause: in CPU-tag mode (0x121a=0x02b9) ph_portlist is the 8367S DESTINATION
+ * PORT MASK (the stock firmware drives jacks 0-4 as ASIC ports, docs/porte.md:53) and xmit sent 0x3F = every jack,
+ * bypassing the VLAN table. RX ph_portlist uses the same physical numbering (pid_dump: PC = port 1, WAN = port 4).
+ * tx_vlan_portmask: -1 = auto (ON only on the DIR-846, default), 0 = off (old 0x3F), 1 = on. When on, the
+ * destination mask follows the 802.1Q VID: VID 1 (WAN, eth0.1) -> tx_mask_wan, anything else -> tx_mask_lan.
+ * Runtime 0644: `echo 0 > /sys/module/rtl819x/parameters/tx_vlan_portmask` restores the old behaviour at once.
+ */
+static int tx_vlan_portmask = -1;
+module_param(tx_vlan_portmask, int, 0644);
+MODULE_PARM_DESC(tx_vlan_portmask, "T7: TX destination port mask by VLAN (-1 = auto: DIR-846 only, 0 = off: all jacks 0x3F, 1 = on)");
+static int tx_mask_lan = 0x0f;		/* 8367S ports 0-3 = LAN jacks */
+module_param(tx_mask_lan, int, 0644);
+MODULE_PARM_DESC(tx_mask_lan, "T7: 8367S destination ports for LAN (VID != 1) CPU frames when tx_vlan_portmask is on (default 0x0f)");
+static int tx_mask_wan = 0x10;		/* 8367S port 4 = WAN jack */
+module_param(tx_mask_wan, int, 0644);
+MODULE_PARM_DESC(tx_mask_wan, "T7: 8367S destination ports for WAN (VID 1) CPU frames when tx_vlan_portmask is on (default 0x10)");
+static bool rtl819x_board_dir846;	/* cached at probe: no OF string compare per frame */
+static u32 rtl819x_tx_mask_hits_lan, rtl819x_tx_mask_hits_wan;
+module_param_named(tx_mask_hits_lan, rtl819x_tx_mask_hits_lan, uint, 0444);
+module_param_named(tx_mask_hits_wan, rtl819x_tx_mask_hits_wan, uint, 0444);
+
+static inline bool rtl819x_tx_vlan_portmask_on(void)
+{
+	int v = READ_ONCE(tx_vlan_portmask);
+
+	return v < 0 ? rtl819x_board_dir846 : v != 0;
+}
+
 static bool rtl819x_open_full_reset_on(void)
 {
 	if (open_full_reset < 0)
@@ -1531,7 +1564,7 @@ static netdev_tx_t rtl819x_eth_xmit(struct sk_buff *skb, struct net_device *dev)
 	 * (M6.5 note: narrowing this is INEFFECTIVE - the switch floods CPU frames
 	 * by VLAN *membership*, ignoring this portlist; see auto-memory.)
 	 */
-	nicTx.portlist = 0x3F;
+	nicTx.portlist = 0x3F;	/* T7: overridden below by tx_vlan_portmask (DIR-846) */
 	/*
 	 * VID from the netdev's hwaccel VLAN tag — eth0.2 (LAN) -> VID 2,
 	 * eth0.1 (WAN) -> VID 1 (the M6.6 Fork A VLAN plan); an untagged frame
@@ -1550,6 +1583,17 @@ static netdev_tx_t rtl819x_eth_xmit(struct sk_buff *skb, struct net_device *dev)
 		nicTx.vid = skb_vlan_tag_get(skb) & 0xfff;
 	else
 		nicTx.vid = 2;
+	if (rtl819x_tx_vlan_portmask_on()) {
+		/* T7: only the jacks of this frame's VLAN (see tx_vlan_portmask). Masks are clamped to the
+		 * six physical-port bits the descriptor carries (ph_portlist & 0x3f). */
+		if (nicTx.vid == 1) {
+			nicTx.portlist = READ_ONCE(tx_mask_wan) & 0x3f;
+			rtl819x_tx_mask_hits_wan++;
+		} else {
+			nicTx.portlist = READ_ONCE(tx_mask_lan) & 0x3f;
+			rtl819x_tx_mask_hits_lan++;
+		}
+	}
 	nicTx.flags = 0;	/* direct-TX: swnic adds PKTHDR_USED_8197F|PKT_OUTGOING */
 
 	if (New_swNic_send(skb, (void *)(uintptr_t)dma, len, &nicTx) != 0) {
@@ -1700,9 +1744,11 @@ static int rtl819x_eth_probe(struct platform_device *pdev)
 	 * on the 846 (sessão 11: 11/11 good inits, 8 x 4 MB bursts) ran with
 	 * fabric_gw_rearm=0. Still writable at runtime. */
 	if (rtl819x_is_dir846()) {
+		rtl819x_board_dir846 = true;	/* T7: cached for the xmit fast path */
 		fabric_gw_rearm = 0;
-		pr_info("rtl819x: DIR-846: fabric_gw_rearm=0, open_full_reset=%d (-1=auto -> %s)\n",
-			open_full_reset, rtl819x_open_full_reset_on() ? "on" : "off");
+		pr_info("rtl819x: DIR-846: fabric_gw_rearm=0, open_full_reset=%d (-1=auto -> %s), tx_vlan_portmask=%d (-> %s, lan=0x%02x wan=0x%02x)\n",
+			open_full_reset, rtl819x_open_full_reset_on() ? "on" : "off", tx_vlan_portmask,
+			rtl819x_tx_vlan_portmask_on() ? "on" : "off", tx_mask_lan, tx_mask_wan);
 	}
 
 	dev = alloc_etherdev(sizeof(*priv));
