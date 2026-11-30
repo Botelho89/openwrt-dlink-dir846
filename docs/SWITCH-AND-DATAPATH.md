@@ -444,6 +444,20 @@ the legacy macros untouched:
 Bench-validated: box → LAN host (cold FDB) 10/10, box → WAN peer (cold) 10/10,
 host-initiated 20/20, NAT 10/10, large-frame RX 20/20, TX never wedged.
 
+**DIR-846 T7/T7b — `ph_portlist` is the destination mask, so `0x3F` leaked to the WAN.**
+In CPU-tag mode (`0x121a = 0x02b9`) `PKT_OUTGOING` sends a CPU frame to exactly the ports in
+`ph_portlist`, with no L2 lookup **and no VLAN membership check**. The legacy `0x3F` therefore
+sent every frame the CPU transmitted — LAN ARP, DHCP/RA, the LAN iperf load — out of every jack,
+the WAN jack included (DIR-846, measured on the RTL8367S MIB: CPU ARP on `br-lan` left port 1
+and port 4 alike, 6/6). Frames that *enter* a jack still follow the VLANs. Fix (`rtl819x-eth.c`,
+`tx_vlan_portmask`): the mask follows the frame's VID — VID 1 → `tx_mask_wan` (`0x10`), VID 2 →
+`tx_mask_lan` (`0x0F`), any other VID dropped — exactly the SoC member masks of
+`sw_add_vlan_fid(VID_WAN, 0x110)` / `(VID_LAN, 0x10F)`. Runtime A/B in one boot with the mask on:
+CPU ARP 6/0, 12 MB router→PC left 3.3 KB on the WAN jack. Default `-1` = auto: on for the
+DIR-846; the DIR-842 runs the same xmit and probably has the same leak, but was not measured, so
+auto leaves it at `0x3F`. The old note that narrowing the portlist was ineffective (M6.5) and the
+`0x7F` member masks described the Fork A trunk, not CPU-tag mode.
+
 ---
 
 ## 6. ★ `CPUICR1` bit 1 `CF_NIC_LITTLE_ENDIAN` — why a NOR boot differed from a TFTP boot
@@ -602,9 +616,10 @@ silently inherited `eth0`'s LAN MAC — and since the ASIC programs its WAN neti
 `LAN = WAN + 1` invariant and blackholed CPU↔WAN traffic while HW-routed frames still
 worked (`02_network:10-17`).
 
-**Only VID 1 and VID 2 exist in the SoC VLAN table.** TX on any other VID is silently
-dropped, because `ph_vlanId` must name a VID whose SoC member mask covers the portlist
-(`rtl819x-eth.c:1269-1276`). The historical M6.2 fallback of VID 9 had had no table entry
+**Only VID 1 and VID 2 exist in the SoC VLAN table** (`sw_add_vlan_fid(VID_WAN, 0x110)` /
+`(VID_LAN, 0x10F)`). `ph_vlanId` must name one of them; with `tx_vlan_portmask` on, xmit drops any
+other VID itself (`tx_mask_drop`). Note that `PKT_OUTGOING` does **not** check the member mask
+against the portlist: the legacy `0x3F` left every jack in either VID (see the T7 note in §5). The historical M6.2 fallback of VID 9 had had no table entry
 since Fork A, so untagged bare-`eth0` TX rode a VID with a garbage member mask; the
 untagged fallback is now VID 2.
 

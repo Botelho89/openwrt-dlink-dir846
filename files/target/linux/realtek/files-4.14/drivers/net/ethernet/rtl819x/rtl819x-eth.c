@@ -986,22 +986,82 @@ static bool rtl819x_is_dir846(void)
  * the PC: p1 in +50, p4 out +0). Cause: in CPU-tag mode (0x121a=0x02b9) ph_portlist is the 8367S DESTINATION
  * PORT MASK (the stock firmware drives jacks 0-4 as ASIC ports, docs/porte.md:53) and xmit sent 0x3F = every jack,
  * bypassing the VLAN table. RX ph_portlist uses the same physical numbering (pid_dump: PC = port 1, WAN = port 4).
- * tx_vlan_portmask: 0 = off (old 0x3F, DEFAULT in T7), 1 = on, -1 = auto (on only on the DIR-846). When on, the
+ * tx_vlan_portmask: 0 = off (old 0x3F), 1 = on, -1 = auto (DEFAULT since T7b: on only on the DIR-846). When on, the
  * destination mask follows the 802.1Q VID: VID 1 (WAN, eth0.1) -> tx_mask_wan, VID 2 (LAN, eth0.2, and untagged
  * bare eth0, which xmit maps to VID 2) -> tx_mask_lan, any other VID -> DROPPED (tx_mask_drop; never a wide mask).
- * Default OFF because only the RX numbering is proven (pid_dump): if the TX bits were SoC switch-core ports
- * (bit 0 = the RGMII trunk) instead of 8367S jacks, 0x10 would black-hole the WAN. 0x0f contains bit 0 in both
- * readings, so the LAN (and SSH) survives the A/B either way. Runtime 0644, A/B: `echo 1` / `echo 0`.
+ * T7 (default 0) proved the TX numbering in hardware with a runtime A/B in one boot (logs/2026-11-29_t7_grav):
+ * CPU ARP on br-lan p1/p4 6/6 with 0 -> 6/0 with 1; 12 MB rot->PC with 1: p1 +13.27 MB, p4 +3.3 KB; p4 unicast ==
+ * tx_mask_hits_wan frame for frame. The masks are exactly the SoC VLAN member masks (rtl865x_start:
+ * sw_add_vlan_fid(VID_LAN, 0x10F) / (VID_WAN, 0x110) = jacks + CPU port 8). The DIR-842 runs the same xmit in
+ * CPU-tag mode but was not measured: auto leaves it at the old 0x3F.
+ * T7b (review T7 I-2/S-2): tx_mask_lan/tx_mask_wan are READ-ONLY at runtime (0444): even a "valid" subset such as
+ * tx_mask_lan=0x01 would cut the jack the operator's SSH arrives on. They can only be set on the kernel cmdline, and
+ * even there they are validated (param_ops): non-zero and within the LAN jacks (GW_JACK_LAN_MASK) / the WAN jack
+ * (BIT(GW_JACK_WAN)). tx_vlan_portmask stays 0644 (runtime A/B, rollback with `echo 0`) but only accepts -1, 0, 1.
+ * A rejected value returns -EINVAL and leaves the parameter unchanged.
  */
-static int tx_vlan_portmask;
-module_param(tx_vlan_portmask, int, 0644);
-MODULE_PARM_DESC(tx_vlan_portmask, "T7: TX destination port mask by VLAN (-1 = auto: DIR-846 only, 0 = off: all jacks 0x3F, 1 = on)");
-static int tx_mask_lan = 0x0f;		/* 8367S ports 0-3 = LAN jacks */
-module_param(tx_mask_lan, int, 0644);
-MODULE_PARM_DESC(tx_mask_lan, "T7: 8367S destination ports for LAN (VID != 1) CPU frames when tx_vlan_portmask is on (default 0x0f)");
-static int tx_mask_wan = 0x10;		/* 8367S port 4 = WAN jack */
-module_param(tx_mask_wan, int, 0644);
-MODULE_PARM_DESC(tx_mask_wan, "T7: 8367S destination ports for WAN (VID 1) CPU frames when tx_vlan_portmask is on (default 0x10)");
+#define RTL819X_TX_ALL_PORTS	0x3F	/* tx_vlan_portmask off: every physical port bit (legacy v18 flood) */
+static int tx_vlan_portmask = -1;
+static int tx_mask_lan = GW_JACK_LAN_MASK;	/* 8367S ports 0-3 = LAN jacks */
+static int tx_mask_wan = BIT(GW_JACK_WAN);	/* 8367S port 4 = WAN jack */
+
+static int rtl819x_param_set_ranged(const char *val, const struct kernel_param *kp, int lo, int hi)
+{
+	int v, ret = kstrtoint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	if (v < lo || v > hi)
+		return -EINVAL;
+	WRITE_ONCE(*(int *)kp->arg, v);
+	return 0;
+}
+
+static int rtl819x_param_set_mask(const char *val, const struct kernel_param *kp, int allowed)
+{
+	int v, ret = kstrtoint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	if (!v || (v & ~allowed))
+		return -EINVAL;
+	WRITE_ONCE(*(int *)kp->arg, v);
+	return 0;
+}
+
+static int rtl819x_set_tx_vlan_portmask(const char *val, const struct kernel_param *kp)
+{
+	return rtl819x_param_set_ranged(val, kp, -1, 1);
+}
+
+static int rtl819x_set_tx_mask_lan(const char *val, const struct kernel_param *kp)
+{
+	return rtl819x_param_set_mask(val, kp, GW_JACK_LAN_MASK);
+}
+
+static int rtl819x_set_tx_mask_wan(const char *val, const struct kernel_param *kp)
+{
+	return rtl819x_param_set_mask(val, kp, BIT(GW_JACK_WAN));
+}
+
+static const struct kernel_param_ops rtl819x_tx_vlan_portmask_ops = {
+	.set = rtl819x_set_tx_vlan_portmask,
+	.get = param_get_int,
+};
+static const struct kernel_param_ops rtl819x_tx_mask_lan_ops = {
+	.set = rtl819x_set_tx_mask_lan,
+	.get = param_get_int,
+};
+static const struct kernel_param_ops rtl819x_tx_mask_wan_ops = {
+	.set = rtl819x_set_tx_mask_wan,
+	.get = param_get_int,
+};
+module_param_cb(tx_vlan_portmask, &rtl819x_tx_vlan_portmask_ops, &tx_vlan_portmask, 0644);
+MODULE_PARM_DESC(tx_vlan_portmask, "T7: TX destination port mask by VLAN (-1 = auto, DEFAULT: DIR-846 only; 0 = off: all ports 0x3F; 1 = on)");
+module_param_cb(tx_mask_lan, &rtl819x_tx_mask_lan_ops, &tx_mask_lan, 0444);
+MODULE_PARM_DESC(tx_mask_lan, "T7: 8367S destination ports for LAN (VID 2) CPU frames when tx_vlan_portmask is on (default 0x0f; read-only, cmdline: non-zero, within 0x0f)");
+module_param_cb(tx_mask_wan, &rtl819x_tx_mask_wan_ops, &tx_mask_wan, 0444);
+MODULE_PARM_DESC(tx_mask_wan, "T7: 8367S destination ports for WAN (VID 1) CPU frames when tx_vlan_portmask is on (default 0x10; read-only, cmdline: non-zero, within 0x10)");
 static bool rtl819x_board_dir846;	/* cached at probe: no OF string compare per frame */
 static u32 rtl819x_tx_mask_hits_lan, rtl819x_tx_mask_hits_wan;
 module_param_named(tx_mask_hits_lan, rtl819x_tx_mask_hits_lan, uint, 0444);
@@ -1548,66 +1608,50 @@ static netdev_tx_t rtl819x_eth_xmit(struct sk_buff *skb, struct net_device *dev)
 
 	pr_err_once("rtl819x DP: first TX (len=%u)\n", len);
 
-	dma = dma_map_single(dev->dev.parent, skb->data, len, DMA_TO_DEVICE);
-	if (dma_mapping_error(dev->dev.parent, dma)) {
-		dev_kfree_skb_any(skb);
-		dev->stats.tx_dropped++;
-		return NETDEV_TX_OK;
-	}
-
 	memset(&nicTx, 0, sizeof(nicTx));
 	nicTx.txIdx = 0;
 	/*
-	 * v18: direct-port flood instead of HWLOOKUP. v17 proved the box RXes hal's
-	 * ARPs and sends replies, but HWLOOKUP UNICAST replies get dropped in the
-	 * switch and never reach hal's wire (while HWLOOKUP broadcast DID reach
-	 * hal). So egress every CPU frame directly to the physical ports 0-5
-	 * (tx_dp=0x3F) in VLAN 9 — this includes the RTL8367R uplink port, mirrors
-	 * the broadcast path that reached hal, and EXCLUDES the CPU port (bit6) so
-	 * the frame can't loop back to us. VLAN 9 egress is untagged (see
-	 * rtl865x_start) so the RTL8367R gets clean frames.
-	 * (M6.5 note: narrowing this is INEFFECTIVE - the switch floods CPU frames
-	 * by VLAN *membership*, ignoring this portlist; see auto-memory.)
-	 */
-	nicTx.portlist = 0x3F;	/* T7: overridden below by tx_vlan_portmask (DIR-846) */
-	/*
-	 * VID from the netdev's hwaccel VLAN tag — eth0.2 (LAN) -> VID 2,
-	 * eth0.1 (WAN) -> VID 1 (the M6.6 Fork A VLAN plan); an untagged frame
-	 * (bare eth0) defaults to the LAN VID. The trunk ports egress tagged
-	 * (rtl865x_start) so the external RTL8367S routes each frame to the
-	 * correct jack by VID.
-	 * Bug #13 requirement: ph_vlanId must name a VID whose SoC VLAN member
-	 * mask covers the 0x3F portlist — only VID 2 (LAN) and VID 1 (WAN) are
-	 * installed (sw_add_vlan, members 0x7F, trunk egress TAGGED), and the
-	 * external RTL8367S only carries those two across the trunk. The old
-	 * fallback, the stale M6.2 vid 9, has had NO VLAN table entry since
-	 * Fork A, so untagged bare-eth0 TX rode a VID with a 0/garbage member
-	 * mask and an unknown tag downstream.
+	 * VID from the netdev's hwaccel VLAN tag: eth0.2 (LAN) -> VID 2, eth0.1 (WAN) -> VID 1; an untagged
+	 * frame (bare eth0) defaults to the LAN VID. ph_vlanId must name an installed SoC VLAN: only VID 1 and
+	 * VID 2 exist (rtl865x_start: sw_add_vlan_fid(VID_WAN, 0x110) / (VID_LAN, 0x10F), CPU-tag mode).
 	 */
 	if (skb_vlan_tag_present(skb))
 		nicTx.vid = skb_vlan_tag_get(skb) & 0xfff;
 	else
 		nicTx.vid = 2;
+	/*
+	 * Destination port mask. In CPU-tag mode (0x121a=0x02b9) ph_portlist is the RTL8367S DESTINATION PORT
+	 * MASK: PKT_OUTGOING (swnic) sends the frame to exactly these ports, with no L2 lookup and no VLAN
+	 * membership check (T7, measured: logs/2026-11-29_t7_grav). The legacy v18 value 0x3F sent every CPU
+	 * frame to every jack, the WAN included. With tx_vlan_portmask on (auto = DIR-846, the default since
+	 * T7b) the mask follows the frame's VLAN; an unknown VID is dropped, never widened. Decided BEFORE the
+	 * DMA map (T7b, review T7 S-1), so the drop path has nothing to unmap.
+	 */
 	if (rtl819x_tx_vlan_portmask_on()) {
-		/* T7: only the jacks of this frame's VLAN (see tx_vlan_portmask). Masks are clamped to the
-		 * six physical-port bits the descriptor carries (ph_portlist & 0x3f). */
 		if (nicTx.vid == 1) {
-			nicTx.portlist = READ_ONCE(tx_mask_wan) & 0x3f;
+			nicTx.portlist = READ_ONCE(tx_mask_wan);
 			rtl819x_tx_mask_hits_wan++;
 		} else if (nicTx.vid == 2) {
-			nicTx.portlist = READ_ONCE(tx_mask_lan) & 0x3f;
+			nicTx.portlist = READ_ONCE(tx_mask_lan);
 			rtl819x_tx_mask_hits_lan++;
 		} else {
 			nicTx.portlist = 0;
 		}
 		if (!nicTx.portlist) {
-			/* T7: unknown VID (or a zero mask) is dropped, never sent to every jack. */
-			dma_unmap_single(dev->dev.parent, dma, len, DMA_TO_DEVICE);
 			dev_kfree_skb_any(skb);
 			dev->stats.tx_dropped++;
 			rtl819x_tx_mask_drop++;
 			return NETDEV_TX_OK;
 		}
+	} else {
+		nicTx.portlist = RTL819X_TX_ALL_PORTS;
+	}
+
+	dma = dma_map_single(dev->dev.parent, skb->data, len, DMA_TO_DEVICE);
+	if (dma_mapping_error(dev->dev.parent, dma)) {
+		dev_kfree_skb_any(skb);
+		dev->stats.tx_dropped++;
+		return NETDEV_TX_OK;
 	}
 	nicTx.flags = 0;	/* direct-TX: swnic adds PKTHDR_USED_8197F|PKT_OUTGOING */
 
