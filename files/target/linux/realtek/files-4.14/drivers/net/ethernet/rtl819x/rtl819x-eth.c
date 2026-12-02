@@ -653,7 +653,13 @@ static void rtl865x_start(void)
 		 * hangs right at 'br-lan forwarding' (the intermittent mode-2 freeze).
 		 * This is the same "frames flow before the CPU path is ready" hazard
 		 * the trap-to-CPU comment above warns about. */
-		REG32(GIMR) |= BSP_SW_IE;
+		{
+			unsigned long gflags;
+
+			local_irq_save(gflags);
+			REG32(GIMR) |= BSP_SW_IE;
+			local_irq_restore(gflags);
+		}
 		set_c0_status(STATUSF_IP4);
 
 		/* --- RGMII trunk (port0 <-> external RTL8367S) cold bring-up ---
@@ -837,13 +843,41 @@ static void rtl865x_start(void)
 		rtl819x_fabric_snapshot();
 }
 
+/* Audit W-4: GIMR is shared with arch/mips/realtek/irq.c (REALTEK_IC_REG_MASK).
+ * Guard every RMW with local_irq_save() so an IRQ cannot interleave between lw/sw. */
+static inline void rtl819x_gimr_update(u32 clear, u32 set)
+{
+	unsigned long flags;
+
+	local_irq_save(flags);
+	REG32(GIMR) = (REG32(GIMR) & ~clear) | set;
+	local_irq_restore(flags);
+}
+
+/* Audit W-1.2: count CPU RX ring runout bits before CPUIISR W1C clears them. */
+u32 rtl819x_rx_pkthdr_runout;
+u32 rtl819x_rx_mbuf_runout;
+module_param_named(rx_pkthdr_runout, rtl819x_rx_pkthdr_runout, uint, 0444);
+module_param_named(rx_mbuf_runout, rtl819x_rx_mbuf_runout, uint, 0444);
+
+static inline void rtl819x_account_runout(u32 isr)
+{
+	if (unlikely(isr & PKTHDR_DESC_RUNOUT_IP_ALL))
+		rtl819x_rx_pkthdr_runout++;
+	if (unlikely(isr & MBUF_DESC_RUNOUT_IP_ALL))
+		rtl819x_rx_mbuf_runout++;
+}
+
 static void rtl865x_down(void)
 {
 	REG32(CPUIIMR) = 0;
 	REG32(CPUIISR) = REG32(CPUIISR);
-	REG32(GIMR) &= ~BSP_SW_IE;
+	rtl819x_gimr_update(BSP_SW_IE, 0);
 	REG32(CPUICR) = 0;
 	REG32(SIRR) = 0;
+	mb();
+	/* Audit I-3: let any in-flight DMA burst drain before freeing/reiniting rings. */
+	udelay(200);
 }
 
 static irqreturn_t rtl819x_eth_isr(int irq, void *dev_id)
@@ -853,6 +887,7 @@ static irqreturn_t rtl819x_eth_isr(int irq, void *dev_id)
 	u32 status;
 
 	status = readl(priv->base + R_CPUIISR);
+	rtl819x_account_runout(status);
 	{ static u32 isr_n; if (unlikely(rtl819x_dp_trace) && !(isr_n++ & 0x7ff)) pr_info("rtl819x isr#%u st=%08x\n", isr_n, status); }	/* T6e W-3: hardirq, off by default */
 
 	/*
@@ -1084,6 +1119,23 @@ static bool rtl819x_open_full_reset_on(void)
 }
 
 static int fabric_reset_mode;	/* latched ladder level for the queued hang_work */
+static u32 rtl819x_tx_timeouts;
+module_param_named(tx_timeouts, rtl819x_tx_timeouts, uint, 0444);
+
+/* Audit S-6: clamp to 1..3 and never let a lower level downgrade a pending higher reset. */
+static void rtl819x_queue_fabric_reset(struct rtl819x_eth_priv *priv, int level)
+{
+	int prev;
+
+	if (level < 1)
+		return;
+	if (level > 3)
+		level = 3;
+	do {
+		prev = READ_ONCE(fabric_reset_mode);
+	} while (prev < level && cmpxchg(&fabric_reset_mode, prev, level) != prev);
+	schedule_work(&priv->hang_work);
+}
 
 /*
  * T6e (T6d review I-2): automatic retry after a failed ring re-init. hang_work arms it; the watchdog
@@ -1252,18 +1304,16 @@ static void rtl819x_hang_check(struct rtl819x_eth_priv *priv)
 
 	/* M7 manual recovery trigger (bench: echo N > .../parameters/fabric_reset). */
 	if (unlikely(fabric_reset)) {
-		fabric_reset_mode = fabric_reset;
-		fabric_reset = 0;
-		schedule_work(&priv->hang_work);
+		int req = xchg(&fabric_reset, 0);
+
+		rtl819x_queue_fabric_reset(priv, req);
 	}
 
 	/* T6e (T6d review I-2): due retry after a failed re-init -> level 3 (only "goes up"). */
 	if (unlikely(READ_ONCE(fabric_retry_pending)) &&
 	    time_after_eq(jiffies, READ_ONCE(fabric_retry_at))) {
 		WRITE_ONCE(fabric_retry_pending, false);
-		if (fabric_reset_mode < 3)
-			fabric_reset_mode = 3;
-		schedule_work(&priv->hang_work);
+		rtl819x_queue_fabric_reset(priv, 3);
 	}
 
 	/*
@@ -1333,8 +1383,7 @@ static void rtl819x_hang_check(struct rtl819x_eth_priv *priv)
 				    (!fcs_last_auto ||
 				     time_after(jiffies, fcs_last_auto + 5 * HZ))) {
 					fcs_last_auto = jiffies | 1;
-					fabric_reset_mode = fabric_autoreset;
-					schedule_work(&priv->hang_work);
+					rtl819x_queue_fabric_reset(priv, fabric_autoreset);
 				}
 			}
 		}
@@ -1398,8 +1447,7 @@ static void rtl819x_hang_check(struct rtl819x_eth_priv *priv)
 				    (!stall_last_auto ||
 				     time_after(jiffies, stall_last_auto + 5 * HZ))) {
 					stall_last_auto = jiffies | 1;
-					fabric_reset_mode = fabric_autoreset;
-					schedule_work(&priv->hang_work);
+					rtl819x_queue_fabric_reset(priv, fabric_autoreset);
 				}
 			}
 		}
@@ -1469,9 +1517,10 @@ static int rtl819x_eth_poll(struct napi_struct *napi, int budget)
 
 	/* Reclaim finished Tx descriptors and unblock the queue. */
 	New_swNic_txDone(0);
-	/* T6e (T6d review I-2): never wake the queue while a failed re-init left the rings freed
-	 * (xmit would map/unmap and bounce NETDEV_TX_BUSY every tick). */
-	if (netif_queue_stopped(dev) && New_swNic_ready())
+	/* T6e (T6d review I-2) + audit W-5: never wake the queue while a failed re-init left
+	 * the rings freed, or until at least 1/4 of the TX ring is free (hysteresis). */
+	if (netif_queue_stopped(dev) && New_swNic_ready() &&
+	    New_swNic_txFree() >= (RTL819X_TX_RING_SIZE / 4))
 		netif_wake_queue(dev);
 
 	while (rx_done < budget) {
@@ -1526,9 +1575,14 @@ static int rtl819x_eth_poll(struct napi_struct *napi, int budget)
 		 * the retry (rtl819x_hang_check) restarts the engine. */
 		if (unlikely(!New_swNic_ready()))
 			return rx_done;
-		REG32(CPUIISR) = REG32(CPUIISR);
+		{
+			u32 st = REG32(CPUIISR);
+
+			rtl819x_account_runout(st);
+			REG32(CPUIISR) = st;
+		}
 		REG32(CPUIIMR) = NIC_IIMR;
-		REG32(GIMR) |= BSP_SW_IE;
+		rtl819x_gimr_update(0, BSP_SW_IE);
 		set_c0_status(STATUSF_IP4);
 		/*
 		 * M6.3b race-close: a frame can land between the New_swNic_receive()
@@ -1627,16 +1681,20 @@ static netdev_tx_t rtl819x_eth_xmit(struct sk_buff *skb, struct net_device *dev)
 	 * T7b) the mask follows the frame's VLAN; an unknown VID is dropped, never widened. Decided BEFORE the
 	 * DMA map (T7b, review T7 S-1), so the drop path has nothing to unmap.
 	 */
+	/* Audit W-5: check TX ring headroom before DMA-mapping to avoid map/unmap churn
+	 * on NETDEV_TX_BUSY (and avoid double-counting tx_mask_hits on retries, delta S-4). */
+	if (unlikely(New_swNic_txFree() < 1)) {
+		netif_stop_queue(dev);
+		return NETDEV_TX_BUSY;
+	}
+
 	if (rtl819x_tx_vlan_portmask_on()) {
-		if (nicTx.vid == 1) {
+		if (nicTx.vid == 1)
 			nicTx.portlist = READ_ONCE(tx_mask_wan);
-			rtl819x_tx_mask_hits_wan++;
-		} else if (nicTx.vid == 2) {
+		else if (nicTx.vid == 2)
 			nicTx.portlist = READ_ONCE(tx_mask_lan);
-			rtl819x_tx_mask_hits_lan++;
-		} else {
+		else
 			nicTx.portlist = 0;
-		}
 		if (!nicTx.portlist) {
 			dev_kfree_skb_any(skb);
 			dev->stats.tx_dropped++;
@@ -1661,9 +1719,31 @@ static netdev_tx_t rtl819x_eth_xmit(struct sk_buff *skb, struct net_device *dev)
 		return NETDEV_TX_BUSY;
 	}
 
+	/* Count hits only after the frame is actually queued (delta T7b S-4). */
+	if (rtl819x_tx_vlan_portmask_on()) {
+		if (nicTx.vid == 1)
+			rtl819x_tx_mask_hits_wan++;
+		else if (nicTx.vid == 2)
+			rtl819x_tx_mask_hits_lan++;
+	}
+
+	if (unlikely(New_swNic_txFree() < 2))
+		netif_stop_queue(dev);
+
 	dev->stats.tx_packets++;
 	dev->stats.tx_bytes += len;
 	return NETDEV_TX_OK;
+}
+
+/* Audit W-5: safety net if the TX ring ever stalls (watchdog_timeo = HZ). */
+static void rtl819x_eth_tx_timeout(struct net_device *dev)
+{
+	struct rtl819x_eth_priv *priv = netdev_priv(dev);
+
+	rtl819x_tx_timeouts++;
+	netdev_err(dev, "tx timeout #%u (tx_free=%u) -> queueing level-3 recovery\n",
+		   rtl819x_tx_timeouts, New_swNic_txFree());
+	rtl819x_queue_fabric_reset(priv, 3);
 }
 
 static int rtl819x_eth_open(struct net_device *dev)
@@ -1729,14 +1809,7 @@ static int rtl819x_eth_open(struct net_device *dev)
 	/* DIR-846 T4: see open_full_reset. Same latch + work as the manual
 	 * fabric_reset trigger in rtl819x_hang_check(). */
 	if (rtl819x_open_full_reset_on()) {
-		/* revisão S-2: never let a concurrent lower manual/auto level
-		 * (latched in the same window) downgrade the open's level 3. */
-		int prev;
-
-		do {
-			prev = READ_ONCE(fabric_reset_mode);
-		} while (prev < 3 && cmpxchg(&fabric_reset_mode, prev, 3) != prev);
-		schedule_work(&priv->hang_work);
+		rtl819x_queue_fabric_reset(priv, 3);
 		netdev_info(dev, "open_full_reset: level-3 fabric reset queued (gw_rearm=%d)\n",
 			    fabric_gw_rearm);
 	}
@@ -1781,6 +1854,7 @@ static const struct net_device_ops rtl819x_eth_netdev_ops = {
 	.ndo_open		= rtl819x_eth_open,
 	.ndo_stop		= rtl819x_eth_stop,
 	.ndo_start_xmit		= rtl819x_eth_xmit,
+	.ndo_tx_timeout		= rtl819x_eth_tx_timeout,
 	.ndo_set_mac_address	= eth_mac_addr,
 	.ndo_validate_addr	= eth_validate_addr,
 	.ndo_flow_offload_check	= rtl819x_hwnat_flow_offload_check,

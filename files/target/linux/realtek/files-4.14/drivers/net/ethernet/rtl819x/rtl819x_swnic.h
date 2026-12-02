@@ -394,6 +394,7 @@ int32 New_swNic_init(uint32 userNeedRxPkthdrRingCnt[NEW_NIC_MAX_RX_DESC_RING],
 int32 New_swNic_send(void *skb, void *output, uint32 len, rtl_nicTx_info *nicTx);
 int32 New_swNic_receive(rtl_nicRx_info *info, int retryCount);
 int32 New_swNic_rxPending(void);
+uint32 New_swNic_txFree(void);		/* audit W-5: free TX ring descriptors */
 bool New_swNic_ready(void);		/* T6e: rings usable (false after a failed re-init) */
 extern int rtl819x_dp_trace;		/* T6e W-3: hot-path console traces */
 int32 New_swNic_txDone(int idx);
@@ -405,5 +406,8 @@ void New_swNic_freeRings(void);
  * wedge detector. Same-CPU softirq increment/read — plain u32 is fine. */
 extern u32 rtl819x_rx_fcs_ok;
 extern u32 rtl819x_rx_fcs_fail;
+/* Audit W-1.2: cumulative CPU RX ring runout events seen in CPUIISR before W1C ack. */
+extern u32 rtl819x_rx_pkthdr_runout;
+extern u32 rtl819x_rx_mbuf_runout;
 
 #endif /* _RTL819X_SWNIC_H */

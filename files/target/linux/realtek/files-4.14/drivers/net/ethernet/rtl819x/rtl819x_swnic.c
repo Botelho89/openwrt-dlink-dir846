@@ -978,6 +978,13 @@ int32 New_swNic_receive(rtl_nicRx_info *info, int retryCount)
 		rr[idx] |= DESC_SWCORE_OWNED;
 		rxCurr = NEXT_IDX(idx, rxCnt);
 
+		{
+			u32 isr = REG32(CPUIISR);
+			if (unlikely(isr & PKTHDR_DESC_RUNOUT_IP_ALL))
+				rtl819x_rx_pkthdr_runout++;
+			if (unlikely(isr & MBUF_DESC_RUNOUT_IP_ALL))
+				rtl819x_rx_mbuf_runout++;
+		}
 		REG32(CPUIISR) = (MBUF_DESC_RUNOUT_IP_ALL | PKTHDR_DESC_RUNOUT_IP_ALL);
 		SMP_UNLOCK_ETH_RECV(flags);
 		return RTL_NICRX_OK;
@@ -1079,6 +1086,20 @@ static int32 _New_swNic_send(void *skb, void *output, uint32 len,
 	REG32(CPUICR) = REG32(CPUICR) & ~(1u << 29);
 	REG32(CPUICR) |= TXFD;
 	return SUCCESS;
+}
+
+uint32 New_swNic_txFree(void)
+{
+	uint32 curr, done;
+
+	if (unlikely(!READ_ONCE(swnic_ready) || !txCnt))
+		return 0;
+	curr = READ_ONCE(txCurr);
+	done = READ_ONCE(txDoneIdx);
+	/* Ring holds at most txCnt - 1 descriptors (NEXT_IDX(curr) == done means full). */
+	if (done > curr)
+		return done - curr - 1;
+	return txCnt - (curr - done) - 1;
 }
 
 int32 New_swNic_send(void *skb, void *output, uint32 len, rtl_nicTx_info *nicTx)
