@@ -1,0 +1,5 @@
+#!/bin/sh
+# base-files init scripts are not auto-enabled; create the K85 rc.d symlink once.
+[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = dir-846-a1 ] || exit 0
+/etc/init.d/dir846-wan-shutdown enable
+exit 0

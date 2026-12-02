@@ -1,0 +1,24 @@
+#!/bin/sh /etc/rc.common
+# Tear down WAN/WAN6 before network's STOP=90 (ifdown -a), which stops
+# interfaces in alphabetical order (lan before wan) and leaves a brief
+# window where router-originated packets to LAN hosts follow the WAN
+# default route (I-13).
+
+STOP=85
+
+start() {
+	return 0
+}
+
+stop() {
+	return 0
+}
+
+shutdown() {
+	[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = dir-846-a1 ] || return 0
+	ifdown wan 2>/dev/null
+	ifdown wan6 2>/dev/null
+	ip -4 route del default dev eth0.1 2>/dev/null
+	ip -6 route del default dev eth0.1 2>/dev/null
+	return 0
+}
