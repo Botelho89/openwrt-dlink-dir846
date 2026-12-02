@@ -1285,6 +1285,24 @@ int rtl8367s_trunk_pause_set(int on)
 }
 EXPORT_SYMBOL(rtl8367s_trunk_pause_set);
 
+/* Audit S-3: single-register link status query for WAN carrier propagation. */
+int rtl8367s_port_link_get(int port)
+{
+	struct rtl8366_smi *smi = g_dir842_smi;
+	u32 data = 0;
+	int err;
+
+	if (!smi || port < 0 || port >= RTL8367B_NUM_PORTS)
+		return -ENODEV;
+
+	err = rtl8366_smi_read_reg(smi, RTL8367B_PORT_STATUS_REG(port), &data);
+	if (err)
+		return err;
+
+	return !!(data & RTL8367B_PORT_STATUS_LINK);
+}
+EXPORT_SYMBOL(rtl8367s_port_link_get);
+
 /* M3b: read-only probe on the 8367S-VB unless dir846_writes bit0 is set.
  * Dumps the boot-code state that the staged tests compare against. */
 static bool rtl8367b_probe_readonly(struct rtl8366_smi *smi)

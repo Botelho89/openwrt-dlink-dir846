@@ -137,6 +137,7 @@ struct rtl819x_eth_priv {
 	int			irq;
 	struct timer_list	rx_timer;	/* polling: drives napi (RX IRQ storms) */
 	struct work_struct	hang_work;	/* M6.5: fabric-wedge soft-recover */
+	struct delayed_work	wan_carrier_work;	/* audit S-3: poll 8367S WAN link */
 };
 
 /* M6.6 Phase 3 fast-offload: the RX IRQ (CP0 IP4) is unreliable on this SoC — a
@@ -467,6 +468,7 @@ MODULE_PARM_DESC(trunk_pause, "RGMII-trunk 802.3x pause: 2=force OFF (default, A
 /* 8367S half of the trunk-pause fix (rtl8367b.c; CONFIG_RTL8367B_PHY=y, so
  * this built-in <-> built-in reference links into vmlinux). */
 extern int rtl8367s_trunk_pause_set(int on);
+extern int rtl8367s_port_link_get(int port);	/* audit S-3: drivers/net/phy/rtl8367b.c */
 
 static void rtl865x_start(void)
 {
@@ -1111,6 +1113,115 @@ static inline bool rtl819x_tx_vlan_portmask_on(void)
 	return v < 0 ? rtl819x_board_dir846 : v != 0;
 }
 
+/*
+ * Audit W-7 (RX half): cross-check 802.1Q VID against the physical ingress jack
+ * reported by the 8367S CPU-tag (info.pid: 0..3 = LAN, 4 = WAN).
+ *   0 = off (legacy: untagged defaults to VID 2, no pid check)
+ *   1 = audit/count only (DEFAULT: never drops, exposes rx_untagged / rx_pid_mismatch)
+ *   2 = strict enforce (drops untagged frames and VID/pid mismatches)
+ */
+static int rx_pid_check = 1;
+static u32 rtl819x_rx_untagged, rtl819x_rx_pid_mismatch;
+static int rtl819x_set_rx_pid_check(const char *val, const struct kernel_param *kp)
+{
+	return rtl819x_param_set_ranged(val, kp, 0, 2);
+}
+static const struct kernel_param_ops rtl819x_rx_pid_check_ops = {
+	.set = rtl819x_set_rx_pid_check,
+	.get = param_get_int,
+};
+module_param_cb(rx_pid_check, &rtl819x_rx_pid_check_ops, &rx_pid_check, 0644);
+MODULE_PARM_DESC(rx_pid_check, "audit W-7: RX VID/CPU-tag pid check (0=off, 1=count only [default], 2=enforce/drop)");
+module_param_named(rx_untagged, rtl819x_rx_untagged, uint, 0444);
+module_param_named(rx_pid_mismatch, rtl819x_rx_pid_mismatch, uint, 0444);
+
+static inline bool rtl819x_rx_vid_matches_pid(u16 vid, u16 pid)
+{
+	if (vid == RTL865X_VID_WAN)
+		return pid == GW_JACK_WAN;
+	if (vid == RTL865X_VID_LAN)
+		return pid < 4;
+	return false;
+}
+
+/*
+ * Audit S-3: propagate the RTL8367S WAN port (port 4) physical link state to
+ * the eth0.1 VLAN netdev via netif_carrier_on/off (never touching eth0/eth0.2).
+ * Polled every 1 s in process context (~0.15 ms SMI read = 0.015% CPU).
+ *   0 = off (DEFAULT for safe bench A/B; rollback restores carrier ON on eth0.1)
+ *   1 = on
+ *  -1 = auto (DIR-846 only)
+ */
+static int wan_carrier_poll;
+static int rtl819x_wan_carrier_state = -1;	/* -1=unknown, 0=down, 1=up */
+static int rtl819x_set_wan_carrier_poll(const char *val, const struct kernel_param *kp)
+{
+	return rtl819x_param_set_ranged(val, kp, -1, 1);
+}
+static const struct kernel_param_ops rtl819x_wan_carrier_poll_ops = {
+	.set = rtl819x_set_wan_carrier_poll,
+	.get = param_get_int,
+};
+module_param_cb(wan_carrier_poll, &rtl819x_wan_carrier_poll_ops, &wan_carrier_poll, 0644);
+MODULE_PARM_DESC(wan_carrier_poll, "audit S-3: poll 8367S port 4 link for eth0.1 carrier (0=off [default], 1=on, -1=auto DIR-846)");
+module_param_named(wan_carrier_state, rtl819x_wan_carrier_state, int, 0444);
+
+static inline bool rtl819x_wan_carrier_on(void)
+{
+	int v = READ_ONCE(wan_carrier_poll);
+
+	return v < 0 ? rtl819x_board_dir846 : v != 0;
+}
+
+static void rtl819x_wan_carrier_work_fn(struct work_struct *w)
+{
+	struct rtl819x_eth_priv *priv =
+		container_of(to_delayed_work(w), struct rtl819x_eth_priv, wan_carrier_work);
+	struct net_device *dev = priv->dev;
+	struct net_device *vlandev;
+	int link;
+
+	if (!netif_running(dev))
+		return;
+
+	if (!rtl819x_wan_carrier_on()) {
+		if (rtl819x_wan_carrier_state == 0) {
+			rcu_read_lock();
+			vlandev = __vlan_find_dev_deep_rcu(dev, htons(ETH_P_8021Q), RTL865X_VID_WAN);
+			if (vlandev)
+				dev_hold(vlandev);
+			rcu_read_unlock();
+			if (vlandev) {
+				netif_carrier_on(vlandev);
+				dev_put(vlandev);
+			}
+			rtl819x_wan_carrier_state = -1;
+		}
+		goto reschedule;
+	}
+
+	link = rtl8367s_port_link_get(GW_JACK_WAN);
+	if (link >= 0) {
+		rtl819x_wan_carrier_state = link;
+		rcu_read_lock();
+		vlandev = __vlan_find_dev_deep_rcu(dev, htons(ETH_P_8021Q), RTL865X_VID_WAN);
+		if (vlandev)
+			dev_hold(vlandev);
+		rcu_read_unlock();
+		if (vlandev) {
+			if (link && !netif_carrier_ok(vlandev))
+				netif_carrier_on(vlandev);
+			else if (!link && netif_carrier_ok(vlandev))
+				netif_carrier_off(vlandev);
+			dev_put(vlandev);
+		}
+	}
+
+reschedule:
+	if (netif_running(dev))
+		schedule_delayed_work(&priv->wan_carrier_work, HZ);
+}
+
 static bool rtl819x_open_full_reset_on(void)
 {
 	if (open_full_reset < 0)
@@ -1545,17 +1656,35 @@ static int rtl819x_eth_poll(struct napi_struct *napi, int budget)
 		 * used info.vid directly, but the cascade gives info.vid=0.)
 		 */
 		{
-			/* M6.6 Fork A two-VLAN demux: frames arrive from the trunk inline-
-			 * 802.1Q tagged with their REAL vid (rtl865x_start makes CPU egress
-			 * tagged). Move the tag into the hwaccel slot so 8021q demuxes by the
-			 * real vid -> eth0.2 (LAN vid2) / eth0.1 (WAN vid1). (The old one-armed
-			 * code force-normalized everything to vid2, which mis-delivered WAN
-			 * frames to eth0.2 and broke two-VLAN software routing.) Untagged
-			 * frames default to the LAN vid. */
+			/* M6.6 Fork A two-VLAN demux + audit W-7 RX cross-check:
+			 * frames arrive from the trunk inline-802.1Q tagged with their real VID
+			 * (eth0.2 = LAN VID 2, eth0.1 = WAN VID 1). With rx_pid_check >= 1 we
+			 * verify that the VID matches the physical ingress jack in info.pid
+			 * (0..3 = LAN, 4 = WAN); mode 1 counts only, mode 2 enforces by dropping. */
+			int pid_mode = READ_ONCE(rx_pid_check);
+
 			if (skb->protocol == htons(ETH_P_8021Q)) {
 				skb = skb_vlan_untag(skb);	/* -> hwaccel tag = real vid */
 				if (!skb) { dev->stats.rx_dropped++; continue; }
+				if (pid_mode >= 1 &&
+				    unlikely(!rtl819x_rx_vid_matches_pid(skb_vlan_tag_get_id(skb),
+									 info.pid))) {
+					rtl819x_rx_pid_mismatch++;
+					if (pid_mode >= 2) {
+						dev_kfree_skb_any(skb);
+						dev->stats.rx_dropped++;
+						continue;
+					}
+				}
 			} else {
+				if (pid_mode >= 1) {
+					rtl819x_rx_untagged++;
+					if (pid_mode >= 2) {
+						dev_kfree_skb_any(skb);
+						dev->stats.rx_dropped++;
+						continue;
+					}
+				}
 				__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), 2);
 			}
 		}
@@ -1797,6 +1926,7 @@ static int rtl819x_eth_open(struct net_device *dev)
 	 * the workqueue list on the next open — and eth0 down/up is exactly the
 	 * D0b path the LAN acceptance repeats. */
 	mod_timer(&priv->rx_timer, jiffies + RTL819X_WATCHDOG_INTERVAL);
+	schedule_delayed_work(&priv->wan_carrier_work, HZ);
 
 	netif_start_queue(dev);
 
@@ -1831,6 +1961,7 @@ static int rtl819x_eth_stop(struct net_device *dev)
 	 * live timer behind. A work queued after this point no-ops on
 	 * !netif_running(). */
 	cancel_work_sync(&priv->hang_work);
+	cancel_delayed_work_sync(&priv->wan_carrier_work);
 	del_timer_sync(&priv->rx_timer);
 	/* T4 (revisão S-1): a tick that ran between the two calls above may have
 	 * re-queued the work; with the timer now dead, this second cancel is final. */
@@ -1893,6 +2024,7 @@ static int rtl819x_eth_probe(struct platform_device *pdev)
 	priv->dev = dev;
 	/* T4 (revisão S-1): once per device lifetime, never in ndo_open. */
 	INIT_WORK(&priv->hang_work, rtl819x_hang_work);
+	INIT_DELAYED_WORK(&priv->wan_carrier_work, rtl819x_wan_carrier_work_fn);
 	timer_setup(&priv->rx_timer, rtl819x_rx_timer, 0);
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
