@@ -1233,6 +1233,23 @@ static int fabric_reset_mode;	/* latched ladder level for the queued hang_work *
 static u32 rtl819x_tx_timeouts;
 module_param_named(tx_timeouts, rtl819x_tx_timeouts, uint, 0444);
 
+/*
+ * T8 review B-1/C-1(c): what ndo_tx_timeout does.
+ *   0 = count only (DEFAULT in T8b: tx_timeouts + log, no reset)
+ *   1 = queue a level-3 recovery (opt-in, A/B on the bench first)
+ */
+static int tx_timeout_reset;	/* 0 = count only */
+static int rtl819x_set_tx_timeout_reset(const char *val, const struct kernel_param *kp)
+{
+	return rtl819x_param_set_ranged(val, kp, 0, 1);
+}
+static const struct kernel_param_ops rtl819x_tx_timeout_reset_ops = {
+	.set = rtl819x_set_tx_timeout_reset,
+	.get = param_get_int,
+};
+module_param_cb(tx_timeout_reset, &rtl819x_tx_timeout_reset_ops, &tx_timeout_reset, 0644);
+MODULE_PARM_DESC(tx_timeout_reset, "T8 C-1: on TX watchdog timeout, 0=count only [default], 1=queue level-3 recovery");
+
 /* Audit S-6: clamp to 1..3 and never let a lower level downgrade a pending higher reset. */
 static void rtl819x_queue_fabric_reset(struct rtl819x_eth_priv *priv, int level)
 {
@@ -1312,6 +1329,9 @@ static void rtl819x_hang_work(struct work_struct *w)
 	del_timer_sync(&priv->rx_timer);
 	napi_disable(&priv->napi);
 	netif_tx_disable(priv->dev);
+	/* T8 review B-1/C-1(a): we stop the queue ourselves for the whole reset (level 3 ~1.7-2.1 s);
+	 * refresh trans_start so dev_watchdog does not read our own stop as a TX hang. */
+	netif_trans_update(priv->dev);
 
 	rtl865x_down();
 	if (mode >= 2) {
@@ -1364,6 +1384,7 @@ static void rtl819x_hang_work(struct work_struct *w)
 	fabric_retry_backoff = 5;
 	rtl865x_start();
 
+	netif_trans_update(priv->dev);	/* T8 C-1(a): fresh watchdog window after the reset */
 	netif_wake_queue(priv->dev);
 	napi_enable(&priv->napi);
 	mod_timer(&priv->rx_timer, jiffies + RTL819X_WATCHDOG_INTERVAL);
@@ -1864,15 +1885,26 @@ static netdev_tx_t rtl819x_eth_xmit(struct sk_buff *skb, struct net_device *dev)
 	return NETDEV_TX_OK;
 }
 
-/* Audit W-5: safety net if the TX ring ever stalls (watchdog_timeo = HZ). */
+/*
+ * Audit W-5: safety net if the TX ring ever stalls (watchdog_timeo = 5 * HZ).
+ * T8 review B-1/C-1(b): never re-queue a reset that is already running, already requested or
+ * waiting for its back-off retry, nor while the rings are down (the retry path owns that case);
+ * and only reset at all when tx_timeout_reset = 1. Runs under netif_tx_lock: log rate-limited.
+ */
 static void rtl819x_eth_tx_timeout(struct net_device *dev)
 {
 	struct rtl819x_eth_priv *priv = netdev_priv(dev);
+	bool busy = work_busy(&priv->hang_work) || READ_ONCE(fabric_reset_mode) ||
+		    READ_ONCE(fabric_retry_pending) || !New_swNic_ready();
+	bool reset = READ_ONCE(tx_timeout_reset) == 1 && !busy;
 
 	rtl819x_tx_timeouts++;
-	netdev_err(dev, "tx timeout #%u (tx_free=%u) -> queueing level-3 recovery\n",
-		   rtl819x_tx_timeouts, New_swNic_txFree());
-	rtl819x_queue_fabric_reset(priv, 3);
+	if (net_ratelimit())
+		netdev_err(dev, "tx timeout #%u (tx_free=%u) -> %s\n", rtl819x_tx_timeouts,
+			   New_swNic_txFree(), reset ? "queueing level-3 recovery" :
+			   busy ? "recovery already in progress, count only" : "count only (tx_timeout_reset=0)");
+	if (reset)
+		rtl819x_queue_fabric_reset(priv, 3);
 }
 
 static int rtl819x_eth_open(struct net_device *dev)
@@ -2045,7 +2077,7 @@ static int rtl819x_eth_probe(struct platform_device *pdev)
 		goto err_free;
 
 	dev->netdev_ops = &rtl819x_eth_netdev_ops;
-	dev->watchdog_timeo = HZ;
+	dev->watchdog_timeo = 5 * HZ;	/* T8 C-1(d): mainline default, > level-3 window (~2 s) */
 	/*
 	 * M6.2: hardware VLAN tag insert/strip. RX frames get the switch VID
 	 * re-attached as a ctag (poll loop) and TX reads the ctag for the
