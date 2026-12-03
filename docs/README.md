@@ -2,7 +2,7 @@
 
 The engineering record for the DIR-842 R1 port: what each subsystem actually does, why it
 is built that way, and which explanations were falsified on the way there. The root
-[`../README.md`](../README.md) is the product-facing entry (status, headline numbers,
+[`../README-DIR842.md`](../README-DIR842.md) is the product-facing entry (status, headline numbers,
 build, install, licence) and is **not** restated here. This file only routes you.
 
 ## What this directory is
@@ -44,7 +44,7 @@ traffic and roaming; treat it as **pre-production** regardless and keep a flash 
 
 **(a) You want to build and flash it.**
 
-1. [`../README.md`](../README.md) — the warnings first, then `build.sh`. (You do not need
+1. [`../README-DIR842.md`](../README-DIR842.md) — the warnings first, then `build.sh`. (You do not need
    `tools/sign-dlink.py`: build.sh signs the images for you.)
 2. [`BENCH.md`](BENCH.md) — serial is **38400 8N1** (`ramboot.sh:20`), how to catch the
    loader, `ramboot.sh` / `flash-nor.sh`, and power control.

@@ -164,7 +164,7 @@ Symmetric to the above — pick whichever matches where you are:
 - **From a running OpenWrt:** `sysupgrade -n …-squashfs-sysupgrade.bin` (verified, survives
   cold power-cycles).
 
-See the main [README](../README.md) "Installing" section for the full first-time flow.
+See the main [README](../README-DIR842.md) "Installing" section for the full first-time flow.
 
 ---
 

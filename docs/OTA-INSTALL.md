@@ -9,7 +9,7 @@ This is verified end-to-end on the hardware: stock firmware 3.0.3 → this port 
 repeatedly.
 
 > **This is the easy path.** The serial / RAM-boot / loader methods in the main
-> [README](../README.md#installing) still work and are the recovery route if anything
+> [README](../README-DIR842.md#installing) still work and are the recovery route if anything
 > goes wrong, but for a normal install you do not need them.
 
 ---
