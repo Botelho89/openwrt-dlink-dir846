@@ -60,6 +60,10 @@ drv_rtl8192cd_init_device_config() {
 	config_add_int beacon_int dtim_period
 	config_add_boolean noscan
 	config_add_int led_type          # panel LED policy, vendor enum led_type (docs/LEDS.md)
+	# Board MIBs pushed before the radio comes up, one 'name=value' per entry, e.g.
+	# DIR-846: list mib 'rfe_type=1' (external 2.4 GHz PA/LNA, the stock value).
+	# Names are vendor MIB names (/proc/wlanN/mib_*); invalid entries are skipped.
+	config_add_array mib
 }
 
 drv_rtl8192cd_init_iface_config() {
@@ -231,10 +235,11 @@ rtl_find_phy() {
 drv_rtl8192cd_setup() {
 	local phy_ifname _rtl_vifs=""
 	local channel htmode country band phy macaddr
-	local beacon_int dtim_period v
+	local beacon_int dtim_period v mibs m
 
 	json_select config
 	json_get_vars channel htmode country band phy macaddr beacon_int dtim_period led_type
+	json_get_values mibs mib
 	json_select ..
 
 	# 'phy' here is the vendor netdev, not a cfg80211 phy. Resolved by identity
@@ -273,6 +278,19 @@ drv_rtl8192cd_setup() {
 		echo "${phy_ifname}_led_type=${led_type:-11}"
 		echo "${phy_ifname}_use40M=$(rtl_htmode_to_use40m "$htmode")"
 		echo "${phy_ifname}_2ndchoffset=$(rtl_htmode_to_offset "$htmode")"
+		for m in $mibs; do
+			case "$m" in
+				[A-Za-z]*=*)
+					case "${m%%=*}" in
+						*[!A-Za-z0-9_]*) logger -t rtl8192cd "mib ignorada: $m" ;;
+						*) case "${m#*=}" in
+							""|*[!A-Za-z0-9_.:-]*) logger -t rtl8192cd "mib ignorada: $m" ;;
+							*) echo "${phy_ifname}_$m" ;;
+						   esac ;;
+					esac ;;
+				*) logger -t rtl8192cd "mib ignorada: $m" ;;
+			esac
+		done
 		[ -n "$beacon_int" ]  && echo "${phy_ifname}_bcnint=$beacon_int"
 		[ -n "$dtim_period" ] && echo "${phy_ifname}_dtimperiod=$dtim_period"
 	} > "$CFGFILE"
