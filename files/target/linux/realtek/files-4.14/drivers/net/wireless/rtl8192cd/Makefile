@@ -221,6 +221,9 @@ CONFIG_PCI_HCI=y
 # The flag's other uses are all in 8192cd_host.c's PCIe ROOT-COMPLEX MDIO PHY
 # setup, which this port does not use (mainline realtek-pci owns the RC) and which
 # is additionally gated on CONFIG_RTL_8198C / 819XD / 8196E / 88E — none defined.
+# DIR-846 A1 (2026-12-04): the strap bit is SET on the 846 (BOOTSTRAP 0x41258ee0,
+# stock driver "clock 40MHz"). 8192cd_hw.c now reads the strap when the flag is off,
+# so leave it OFF on both boards.
 # CONFIG_PHY_EAT_40MHZ=y
 # (G4) CONFIG_RTL_5G_SLOT_0=y
 CONFIG_RTL_CLIENT_MODE_SUPPORT=y
@@ -302,8 +305,10 @@ ccflags-y += -DCONFIG_BAND_2G_ON_WLAN0
 ccflags-y += -DCONFIG_FREE_WBB_PIN
 ccflags-y += -DCONFIG_MAC_PHY_RF_Parameter_V702B_Skyworth
 ccflags-y += -DCONFIG_PCI_HCI
-# ✗ OFF — see the CONFIG_PHY_EAT_40MHZ block above. This board's WLAN crystal is
-#   25 MHz; asserting this made the 8197F PLL come up for a 40 MHz crystal.
+# ✗ OFF — see the CONFIG_PHY_EAT_40MHZ block above. Since DIR-846 W1b the 8197F
+#   branch reads the bootstrap strap (SR+0x08 BIT(24)) when this is OFF, so the same
+#   module is right on the 842 (25 MHz) and the 846 (40 MHz). Asserting it would
+#   force 40 MHz on every board.
 # ccflags-y += -DCONFIG_PHY_EAT_40MHZ
 # (G4) ccflags-y += -DCONFIG_RTL_5G_SLOT_0
 ccflags-y += -DCONFIG_RTL_CLIENT_MODE_SUPPORT

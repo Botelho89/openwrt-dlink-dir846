@@ -14673,8 +14673,17 @@ int rtl8192cd_init_hw_PCI(struct rtl8192cd_priv *priv)
     	if(GET_CHIP_VER(priv) == VERSION_8197F) {
             #ifdef CONFIG_PHY_EAT_40MHZ
     		ClkSel = XTAL_CLK_SEL_40M;
-            #else	
-    		ClkSel = XTAL_CLK_SEL_25M;
+            #else
+		/* Port: the crystal is a per-BOARD fact, read it from the SoC bootstrap
+		 * (SR+0x08 BIT(24), REALTEK_SR_BS_40MHZ; the same test as the vendor's
+		 * CONFIG_AUTO_PCIE_PHY_SCAN branch above, which this build never enables).
+		 * DIR-842 C1/R1: bit clear -> 25 MHz (BOOTSTRAP 0x40258ec0).
+		 * DIR-846 A1:    bit set   -> 40 MHz (BOOTSTRAP 0x41258ee0; stock driver
+		 * prints "clock 40MHz"). A fixed 25 MHz here leaves the 846 LO off by 1.6x. */
+		if (REG32(0xb8000008) & 0x1000000)
+			ClkSel = XTAL_CLK_SEL_40M;
+		else
+			ClkSel = XTAL_CLK_SEL_25M;
             #endif
         }
         else 
