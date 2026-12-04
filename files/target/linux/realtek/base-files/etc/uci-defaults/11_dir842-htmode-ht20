@@ -4,8 +4,9 @@
 # and on this unit those widths associate clients but never complete DHCP
 # (docs/WIFI-DUAL-BAND.md, 4c358a2). Only HT20 carries data. Bump it; touch nothing
 # else. Sorts after 10_ (which may create radio0 via `wifi config`) and before 99_.
-# dir846: este script é só do DIR-842 R1 (guarda por board_name — revisão I6, 2026-11-25)
-[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = gwr1200ac-v1 ] || exit 0
+# dir846: guarda por board_name (revisão I6, 2026-11-25); desde o W1 vale para o 842 e o 846.
+# Also the DIR-846 A1 (W1, 2026-12-04): same two radios, same wlan0/wlan1 naming hazard.
+case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in gwr1200ac-v1|dir-846-a1) ;; *) exit 0 ;; esac
 case "$(uci -q get wireless.radio0.htmode)" in
 	VHT80|VHT40|HT40)
 		uci -q set wireless.radio0.htmode='HT20'

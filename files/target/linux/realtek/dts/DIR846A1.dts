@@ -2,8 +2,9 @@
 /*
  * D-Link DIR-846 A1 (RTL8197FH + RTL8812BRH + RTL8367S, 64 MB DDR2, 16 MB MX25L128).
  *
- * Versão de TESTE do M2 (plano rota1-m0-m2): Wi-Fi DESLIGADO (wmac/pcie0 disabled; revisão I10) e LED sys
- * em heartbeat para diagnóstico sem serial. Estrutura igual ao GWR1200ACV1.dts (DIR-842 R1), que funciona.
+ * Desde o W1 (2026-12-04): pcie0 (RTL8812BRH, 5 GHz, rtw88) e wmac (2,4 GHz do SoC) LIGADOS no DTS, como no
+ * GWR1200ACV1.dts (DIR-842 R1); os rádios continuam desligados por padrão na uci (disabled=1, ver
+ * etc/uci-defaults/09_wireless-dir846). LED sys em heartbeat para diagnóstico sem serial.
  * Fontes de cada valor: projeto DIR-846, docs/porte.md §3/§6 e docs/build.md §4.
  */
 /dts-v1/;
@@ -71,13 +72,16 @@
 	};
 };
 
-/* M2: rádios desligados até M4/M5 (revisão I10). */
+/* W1 (M4/M5): rádios presentes no DTS. O wmac habilita o stub rtl8197f-wmac (sonda o bloco e abre o portão
+ * SR+0x64; o rtl8192cd faz o resto) e o pcie0 sobe o link do RTL8812BRH (pci-realtek com o retorno limpo
+ * sem link do fork: sem link = linha no log, não travamento). O pcie1 segue desligado no .dtsi (divide a
+ * IRQ 6 com o wmac). Até o W1 os dois ficavam "disabled" (M2, revisão I10). */
 &wmac {
-	status = "disabled";
+	status = "okay";
 };
 
 &pcie0 {
-	status = "disabled";
+	status = "okay";
 };
 
 &gpio0 {

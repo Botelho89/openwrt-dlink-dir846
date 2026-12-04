@@ -1,0 +1,77 @@
+#!/bin/sh
+# D-Link DIR-846 A1 (W1, 2026-12-04): seed both radios, DISABLED, with no credential baked in.
+#
+#   radio0  mac80211 / rtw88   RTL8812BRH on pcie0, 5 GHz only, RFE 7 (07-rtw8822b-rfe7-dir846.patch)
+#   radio1  rtl8192cd (WEXT)   RTL8197F on-SoC WMAC, 2.4 GHz, RFE 1 = external PA/LNA (stock /proc/wlan1/mib_rf)
+#
+# Both stay disabled='1' until the owner sets an SSID/key and enables them (uci + `wifi up`): a published
+# image must not open an AP by itself. MACs are the stock per-unit ones (docs/porte.md §3.1 of the project):
+# 5 GHz = H601+0x22 (0x20022 = 131106, stock wlan0), 2.4 GHz = LAN MAC + 2 (stock wlan1).
+# Runs once; exits non-zero (and is retried next boot) only while the 5 GHz phy has not been detected yet.
+[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = dir-846-a1 ] || exit 0
+
+. /lib/functions.sh
+. /lib/functions/system.sh
+
+# Same as stock: the vendor driver's config file lives in RAM, never on flash.
+[ -e /etc/Wireless ] || ln -s /tmp /etc/Wireless
+[ -e /etc/config/wireless ] || touch /etc/config/wireless
+
+# ---- 2.4 GHz (vendor rtl8192cd) ----------------------------------------------------------------
+if ! uci -q get wireless.radio1 >/dev/null; then
+	mac24=$(macaddr_add "$(mtd_get_mac_binary boot 131079)" 2)
+	uci -q batch <<EOF
+set wireless.radio1='wifi-device'
+set wireless.radio1.type='rtl8192cd'
+set wireless.radio1.hwmode='11g'
+set wireless.radio1.channel='11'
+set wireless.radio1.htmode='HT20'
+set wireless.radio1.band='11'
+set wireless.radio1.country='1'
+set wireless.radio1.disabled='1'
+add_list wireless.radio1.mib='rfe_type=1'
+set wireless.default_radio1='wifi-iface'
+set wireless.default_radio1.device='radio1'
+set wireless.default_radio1.network='lan'
+set wireless.default_radio1.mode='ap'
+set wireless.default_radio1.ssid='DIR846-2G'
+set wireless.default_radio1.encryption='none'
+EOF
+	case "$mac24" in
+		??:??:??:??:??:??) uci -q set wireless.radio1.macaddr="$mac24" ;;
+		*) logger -t dir846 "2.4 GHz: MAC da flash ilegível ('$mac24'), fica o do driver" ;;
+	esac
+	uci -q commit wireless
+fi
+
+# ---- 5 GHz (rtw88) ------------------------------------------------------------------------------
+# mac80211's own detection creates radio0 when the phy appears; run it here if it has not yet.
+[ -x /sbin/wifi ] && ! uci -q get wireless.radio0 >/dev/null && wifi config >/dev/null 2>&1
+[ "$(uci -q get wireless.radio0.type)" = mac80211 ] || {
+	logger -t dir846 "5 GHz: radio0 (rtw88) ainda não detectado; tento de novo no próximo boot"
+	exit 1
+}
+[ "$(uci -q get wireless.radio0.dir846_seeded)" = 1 ] && exit 0
+
+mac5=$(mtd_get_mac_binary boot 131106)
+uci -q batch <<EOF
+set wireless.radio0.hwmode='11a'
+set wireless.radio0.channel='36'
+set wireless.radio0.htmode='HT20'
+set wireless.radio0.country='BR'
+set wireless.radio0.disabled='1'
+set wireless.radio0.dir846_seeded='1'
+set wireless.default_radio0='wifi-iface'
+set wireless.default_radio0.device='radio0'
+set wireless.default_radio0.network='lan'
+set wireless.default_radio0.mode='ap'
+set wireless.default_radio0.ssid='DIR846-5G'
+set wireless.default_radio0.encryption='none'
+delete wireless.default_radio0.key
+EOF
+case "$mac5" in
+	??:??:??:??:??:??) uci -q set wireless.default_radio0.macaddr="$mac5" ;;
+	*) logger -t dir846 "5 GHz: MAC da flash ilegível ('$mac5'), fica o do driver" ;;
+esac
+uci -q commit wireless
+exit 0

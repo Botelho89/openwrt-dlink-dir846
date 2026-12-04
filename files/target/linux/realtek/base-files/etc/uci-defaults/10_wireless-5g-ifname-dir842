@@ -30,8 +30,9 @@
 # deletes a uci-defaults script that SUCCEEDS, so failing keeps this file and re-runs
 # it next boot instead of silently deleting it having done nothing.
 
-# dir846: este script é só do DIR-842 R1 (guarda por board_name — revisão I6, 2026-11-25)
-[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = gwr1200ac-v1 ] || exit 0
+# dir846: guarda por board_name (revisão I6, 2026-11-25); desde o W1 vale para o 842 e o 846.
+# Also the DIR-846 A1 (W1, 2026-12-04): same two radios, same wlan0/wlan1 naming hazard.
+case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in gwr1200ac-v1|dir-846-a1) ;; *) exit 0 ;; esac
 [ -x /sbin/wifi ] && ! uci -q get wireless.@wifi-iface[0] >/dev/null 2>&1 && \
 	wifi config >/dev/null 2>&1
 
