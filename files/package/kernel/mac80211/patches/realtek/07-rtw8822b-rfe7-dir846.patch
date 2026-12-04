@@ -1,0 +1,108 @@
+rtw88: RTL8822B RFE type 7 (external FEM on both bands) for the D-Link DIR-846 A1
+
+The DIR-846 A1 5 GHz radio is an RTL8812BRH (RTL8822B silicon, 5 GHz only) on an
+external PA/LNA front end that the stock firmware hard-codes as RFE type 7. rtw88
+only knows RFE 2/3/5 and would refuse the chip (or, with the DIR-842 blank-efuse
+fallback, drive it as RFE 2 and load the wrong AGC/RF table branches).
+
+- rfe_info[7]: eFEM CCA on both bands, eFEM RFE pins (same pins as RFE 2's 5 GHz).
+- rfe_defs[7]: rtw88's type-2 power tables (limits 11-23 dB below the vendor's
+  type-7 limits on 5 GHz; the by-rate table only shapes rates around the base).
+- On dlink,dir-846-a1 only: force rfe_option=7 (log the efuse value) and do not
+  register the 2.4 GHz band. Other boards (DIR-842) are unaffected.
+
+--- a/drivers/net/wireless/realtek/rtw88/rtw8822b.c
++++ b/drivers/net/wireless/realtek/rtw88/rtw8822b.c
+@@ -3,6 +3,7 @@
+  */
+ 
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include "main.h"
+ #include "coex.h"
+ #include "fw.h"
+@@ -43,6 +44,15 @@
+ 		pr_info("rtw88: blank efuse (rfe=0xff), defaulting rfe_option=2\n");
+ 		efuse->rfe_option = 2;
+ 	}
++	/* D-Link DIR-846 A1: the 5 GHz radio is an RTL8812BRH (RTL8822B silicon,
++	 * 5 GHz only) behind an external PA/LNA front end that the stock firmware
++	 * hard-codes as RFE type 7 (/proc/wlan0/mib_rf: "rfe_type: 7"), whatever
++	 * the efuse holds. Do the same, and log what the efuse said. */
++	if (of_machine_is_compatible("dlink,dir-846-a1")) {
++		pr_info("rtw88: DIR-846: efuse rfe_option=0x%02x, using RFE type 7\n",
++			map->rfe_option);
++		efuse->rfe_option = 7;
++	}
+ 	efuse->rf_board_option = map->rf_board_option;
+ 	efuse->crystal_cap = map->xtal_k;
+ 	efuse->pa_type_2g = map->pa_type;
+@@ -399,10 +409,21 @@
+ 	.rtw_set_channel_rfe = &rtw8822b_set_channel_rfe_ ## set_ch,	\
+ 	}
+ 
++/* External FEM on both bands (vendor RFE 1/6/7: same RFE control pins as the
++ * eFEM path of RFE 2, eFEM CCA thresholds on 2.4 GHz too). */
++#define EFEM_CCUT(set_ch) {						\
++	.cca_ccut_2g = &cca_efem_ccut,					\
++	.cca_ccut_5g = &cca_efem_ccut,					\
++	.fem = RTW_RFE_EFEM,						\
++	.ifem_ext = false,						\
++	.rtw_set_channel_rfe = &rtw8822b_set_channel_rfe_ ## set_ch,	\
++	}
++
+ static const struct rtw8822b_rfe_info rtw8822b_rfe_info[] = {
+ 	[2] = I2GE5G_CCUT(efem),
+ 	[3] = IFEM_EXT_CCUT(ifem),
+ 	[5] = IFEM_EXT_CCUT(ifem),
++	[7] = EFEM_CCUT(efem),
+ };
+ 
+ static void rtw8822b_set_channel_cca(struct rtw_dev *rtwdev, u8 channel, u8 bw,
+@@ -1261,7 +1282,8 @@
+ 		coex_rfe->ant_switch_exist = true;
+ 
+ 	if (coex_rfe->rfe_module_type == 2 ||
+-	    coex_rfe->rfe_module_type == 4) {
++	    coex_rfe->rfe_module_type == 4 ||
++	    coex_rfe->rfe_module_type == 7) {	/* DIR-846: external FEM */
+ 		rtw_coex_write_scbd(rtwdev, COEX_SCBD_EXTFEM, true);
+ 		is_ext_fem = true;
+ 	} else {
+@@ -2060,6 +2082,13 @@
+ 	[2] = RTW_DEF_RFE(8822b, 2, 2),
+ 	[3] = RTW_DEF_RFE(8822b, 3, 0),
+ 	[5] = RTW_DEF_RFE(8822b, 5, 5),
++	/* RFE 7 (DIR-846): rtw88 has no type-7 power tables. Its type-2 limits
++	 * are 11-23 dB below the vendor's type-7 limits on every 5 GHz entry
++	 * (vendor SDK TXPWR_LMT_8822Bmp_Type7, identical to the stock DIR-846
++	 * driver's), so they are the conservative choice; the by-rate table only
++	 * shapes rates relative to the efuse base index. The RFE-7 branches of
++	 * the AGC/RF tables are selected by rfe_option itself. */
++	[7] = RTW_DEF_RFE(8822b, 2, 2),
+ };
+ 
+ static const struct rtw_hw_reg rtw8822b_dig[] = {
+--- a/drivers/net/wireless/realtek/rtw88/main.c
++++ b/drivers/net/wireless/realtek/rtw88/main.c
+@@ -2,6 +2,8 @@
+ /* Copyright(c) 2018-2019  Realtek Corporation
+  */
+ 
++#include <linux/of.h>
++
+ #include "main.h"
+ #include "regd.h"
+ #include "fw.h"
+@@ -1109,7 +1111,10 @@
+ 	struct rtw_dev *rtwdev = hw->priv;
+ 	struct ieee80211_supported_band *sband;
+ 
+-	if (chip->band & RTW_BAND_2G) {
++	/* D-Link DIR-846 A1: the RTL8812BRH has no 2.4 GHz front end (the board's
++	 * 2.4 GHz radio is the SoC WMAC); never offer that band on this radio. */
++	if ((chip->band & RTW_BAND_2G) &&
++	    !of_machine_is_compatible("dlink,dir-846-a1")) {
+ 		sband = kmemdup(&rtw_band_2ghz, sizeof(*sband), GFP_KERNEL);
+ 		if (!sband)
+ 			goto err_out;
