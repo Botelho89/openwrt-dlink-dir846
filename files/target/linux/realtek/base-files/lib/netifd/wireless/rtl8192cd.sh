@@ -51,6 +51,7 @@ init_wireless_driver "$@"
 
 IFCONFIG=/sbin/ifconfig
 CFGDIR=/etc/Wireless
+CFGDIR_RAM=/tmp         # /etc/Wireless must be a symlink to this tmpfs dir (stock does the same)
 CFGFILE="$CFGDIR/RTL8192CD.dat"
 
 drv_rtl8192cd_init_device_config() {
@@ -162,6 +163,7 @@ rtl8192cd_emit_vif() {
 	[ -n "$ifname" ] || ifname="$phy_ifname"
 
 	[ "$mode" = "ap" ] || {
+		_rtl_vif_failed=1
 		wireless_setup_vif_failed UNSUPPORTED_MODE
 		return 1
 	}
@@ -194,6 +196,9 @@ rtl8192cd_emit_vif() {
 		fi
 		rtl_emit_encryption "$ifname" "$encryption" "$key"
 	} >> "$CFGFILE" || {
+		# The ssid/opmode lines are ALREADY in the .dat at this point: the caller must
+		# not bring the radio up (it would be an open AP with this ssid). See _rtl_vif_failed.
+		_rtl_vif_failed=1
 		wireless_setup_vif_failed UNSUPPORTED_ENCRYPTION
 		return 1
 	}
@@ -233,7 +238,7 @@ rtl_find_phy() {
 }
 
 drv_rtl8192cd_setup() {
-	local phy_ifname _rtl_vifs=""
+	local phy_ifname _rtl_vifs="" _rtl_vif_failed=""
 	local channel htmode country band phy macaddr
 	local beacon_int dtim_period v mibs m
 
@@ -258,8 +263,17 @@ drv_rtl8192cd_setup() {
 		return 1
 	}
 
-	# Stock symlinks /etc/Wireless -> /tmp so this never touches flash.
-	[ -d "$CFGDIR" ] || mkdir -p "$CFGDIR"
+	# Stock symlinks /etc/Wireless -> /tmp so this never touches flash. Never mkdir it
+	# here: a real directory lives on the overlay (a flash write on every `wifi up`), and
+	# with a broken link every write below fails and the driver comes up on its own
+	# defaults (channel 1, rfe_type 0: the unplanned emission of the DIR-846 W0 run 1).
+	# 09_wireless-dir846 creates the link. (DIR-846 review W1b I-4/S-2.)
+	[ -L "$CFGDIR" ] && [ "$(readlink "$CFGDIR")" = "$CFGDIR_RAM" ] && [ -d "$CFGDIR/" ] || {
+		logger -t rtl8192cd "$CFGDIR is not a symlink to $CFGDIR_RAM: radio not brought up"
+		wireless_set_retry 0
+		wireless_setup_failed CFGDIR_NOT_TMPFS
+		return 1
+	}
 
 	$IFCONFIG "$phy_ifname" down
 
@@ -293,9 +307,23 @@ drv_rtl8192cd_setup() {
 		done
 		[ -n "$beacon_int" ]  && echo "${phy_ifname}_bcnint=$beacon_int"
 		[ -n "$dtim_period" ] && echo "${phy_ifname}_dtimperiod=$dtim_period"
-	} > "$CFGFILE"
+		:	# the group's status must be the redirection's, not the last [ -n ] test
+	} > "$CFGFILE" || {
+		rm -f "$CFGFILE"
+		wireless_setup_failed CFGFILE_FAILED
+		return 1
+	}
 
 	for_each_interface "ap" rtl8192cd_emit_vif
+
+	# All or nothing: any failed vif (its ssid may already be in the .dat without the
+	# encryption lines) or no vif at all (the driver would beacon its default ssid,
+	# open) keeps the radio down.
+	[ -z "$_rtl_vif_failed" ] && [ -n "$_rtl_vifs" ] || {
+		rm -f "$CFGFILE"
+		wireless_setup_failed VIF_FAILED
+		return 1
+	}
 
 	[ -n "$macaddr" ] && $IFCONFIG "$phy_ifname" hw ether "$macaddr"
 

@@ -8,12 +8,15 @@
 # image must not open an AP by itself. MACs are the stock per-unit ones (docs/porte.md §3.1 of the project):
 # 5 GHz = H601+0x22 (0x20022 = 131106, stock wlan0), 2.4 GHz = LAN MAC + 2 (stock wlan1).
 # Runs once; exits non-zero (and is retried next boot) only while the 5 GHz phy has not been detected yet.
+# W1c-a (2026-12-04): the image ships without rtw88, so only radio1 is seeded (see the guard below).
 [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = dir-846-a1 ] || exit 0
 
 . /lib/functions.sh
 . /lib/functions/system.sh
 
-# Same as stock: the vendor driver's config file lives in RAM, never on flash.
+# Same as stock: the vendor driver's config file lives in RAM, never on flash. A broken link (target gone)
+# is replaced; a real directory is left alone and the rtl8192cd handler refuses it (review W1b S-2).
+[ -L /etc/Wireless ] && [ ! -e /etc/Wireless ] && rm -f /etc/Wireless
 [ -e /etc/Wireless ] || ln -s /tmp /etc/Wireless
 [ -e /etc/config/wireless ] || touch /etc/config/wireless
 
@@ -45,6 +48,8 @@ EOF
 fi
 
 # ---- 5 GHz (rtw88) ------------------------------------------------------------------------------
+# Image without rtw88 (W1c-a/W1c-b: 2.4 GHz only): nothing to seed, and no retry on every boot.
+ls /lib/modules/*/rtw88_core.ko >/dev/null 2>&1 || exit 0
 # mac80211's own detection creates radio0 when the phy appears; run it here if it has not yet.
 [ -x /sbin/wifi ] && ! uci -q get wireless.radio0 >/dev/null && wifi config >/dev/null 2>&1
 [ "$(uci -q get wireless.radio0.type)" = mac80211 ] || {

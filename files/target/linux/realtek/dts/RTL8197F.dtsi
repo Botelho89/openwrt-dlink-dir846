@@ -102,8 +102,10 @@
 	};
 
 	/*
-	 * PCIe reference clock for the pci-realtek RC PHY MDIO setup. The driver
-	 * picks the 40 MHz vs 25 MHz PHY register sequence off clk_get_rate().
+	 * PCIe reference clock. pci-realtek does NOT use this rate for the RC PHY
+	 * MDIO table: it reads the crystal from the bootstrap strap (SR+0x08
+	 * BIT(24), pci-realtek.c:274) and only prints clk_get_rate() in the log.
+	 * Keep it matching the board anyway. (Corrected 2026-12-04, review W1b S-3.)
 	 * DIR-842: the SoC bootstrap register proves the crystal is 25 MHz —
 	 * boot log "BOOTSTRAP = 8197f001 0 40258ec0 80000800", so sr_r32(0x08) =
 	 * 0x40258ec0, and REALTEK_SR_BS_40MHZ = BIT(24) is CLEAR (0x40258ec0 &
@@ -216,9 +218,10 @@
 	 * nothing in hardware supplies them. Note this also means the DIR-842's blank
 	 * RTL8822BE efuse is IRRELEVANT to 2.4 GHz — that blocker is 5 GHz-only.
 	 *
-	 * status stays "disabled" here: declaring the node is G1. There is no
-	 * mainline driver bound to this compatible yet (G2 authors one), so enabling
-	 * it would only assert an unclaimed region.
+	 * status is "disabled" here; boards opt in (DIR-842 GWR1200ACV1.dts, DIR-846
+	 * since W1). With it enabled the rtl8197f-wmac stub probes the block and opens
+	 * the SR+0x64 gate, and the vendor rtl8192cd drives the radio.
+	 * (Corrected 2026-12-04, review W1b S-3.)
 	 */
 	wmac: wmac@18640000 {
 		compatible = "realtek,rtl8197f-wmac";

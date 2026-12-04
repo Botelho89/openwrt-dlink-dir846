@@ -275,7 +275,7 @@ define Device/DIR846A1
   IMAGES := factory.bin sysupgrade.bin
   IMAGE/factory.bin = append-kernel | pad-offset 4k 16 | append-rootfs | pad-offset 64k 18 | cvimg-kernel | pad-rootfs | check-size
   IMAGE/sysupgrade.bin = append-kernel | pad-offset 4k 16 | append-rootfs | pad-offset 64k 18 | cvimg-kernel | pad-rootfs | append-metadata | check-size
-  # M2: sem Wi-Fi (rádios só no M4/M5; DTS também os desliga).
+  # Sem pacotes de Wi-Fi aqui: o seed-dir846.config escolhe (W1c-a: só o rtl8192cd, 2,4 GHz).
   DEVICE_PACKAGES := kmod-leds-gpio kmod-gpio-button-hotplug swconfig
 endef
 TARGET_DEVICES += DIR846A1
