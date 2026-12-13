@@ -1,0 +1,86 @@
+#!/bin/sh
+# D-Link DIR-846 A1 (W2d-L, 2026-12-13): load THIS unit's 2.4 GHz TX power tables into radio1.
+#
+# The factory calibration block "H601" (boot partition, 0x20000) carries the per-unit tables the stock
+# firmware loads into the rtl8192cd MIB (they match the stock /proc/wlan1/mib_rf). They are pushed through
+# the handler as 'list mib' entries, 14 bytes = 14 channels each, read at 0x20692 + 14*i:
+#   pwrlevelCCK_A pwrlevelCCK_B pwrlevelHT40_1S_A pwrlevelHT40_1S_B pwrdiffHT40_2S pwrdiffHT20 pwrdiffOFDM
+# Without them the HAL defaults are used (as on every image before this one).
+# All or nothing: the block must carry the magic, a length field covering the tables (LE u16 at 0x20004,
+# >= 0x6EE when counted from 0x20006), pwrlevel* bytes in 0x01..0x3F (eFuse range) and no erased (all 0xFF)
+# pwrdiff* table (their bytes are two signed nibbles, so 0x00 and >= 0x40 are legal). xcap/ther are NOT
+# loaded: their position in H601 is not established.
+# Leaves one "dir846: 2.4 GHz H601: ..." line in the kernel log (logd is not up yet at S10, so no logger).
+# Never touches anything when any check fails, reverts its own uci changes if uci fails half-way (the boot
+# script commits everything at the end) and always exits 0 (runs once).
+#
+# Shell constructs, checked against the BusyBox 1.31.1 ash of this build (CONFIG_FEATURE_SH_MATH_64=y,
+# CONFIG_FEATURE_SH_MATH_BASE unset): ${#v} (ash.c:7453, VSLENGTH); ${v#??} and ${v%"..."} (ash.c:7471-7473
+# -> scanleft/scanright, patterns via pmatch = musl fnmatch, ash.c:6289); case with [!0-9a-f] (casematch ->
+# patmatch -> pmatch, ash.c:7985-7997; musl 1.1.24 fnmatch.c:112 takes '!' as bracket negation);
+# $((0x..)) (math.c:575, strtoull base 0); [ -ge/-le ] (test.c:325, INTGE). hexdump -e is the same applet
+# get_mac_binary uses (lib/functions/system.sh).
+KMSG=/dev/kmsg
+. /lib/functions.sh
+
+msg() { echo "dir846: 2.4 GHz H601: $*" >> "$KMSG" 2>/dev/null; }
+
+[ "$(board_name)" = dir-846-a1 ] || exit 0
+[ "$(uci -q get wireless.radio1.type)" = rtl8192cd ] || exit 0
+
+NAMES="pwrlevelCCK_A pwrlevelCCK_B pwrlevelHT40_1S_A pwrlevelHT40_1S_B pwrdiffHT40_2S pwrdiffHT20 pwrdiffOFDM"
+
+# Already calibrated (by this script on an earlier image, or by hand): leave the list alone.
+mib=" $(uci -q get wireless.radio1.mib) "
+for n in $NAMES; do
+	case "$mib" in *" $n="*) exit 0 ;; esac
+done
+
+part=$(find_mtd_part boot)
+[ -n "$part" ] && [ -e "$part" ] || { msg "sem particao boot"; exit 0; }
+
+rd() { hexdump -v -n "$1" -s "$2" -e "$1/1 \"%02x\"" "$part" 2>/dev/null; }
+
+[ "$(rd 4 131072)" = 48363031 ] || { msg "sem magia H601"; exit 0; }
+
+l=$(rd 2 131076)
+case "$l" in
+	[0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+	*) msg "comprimento ilegivel"; exit 0 ;;
+esac
+len=$((0x${l#??}${l%??}))
+[ "$len" -ge $((0x6EE)) ] || { msg "comprimento $len curto"; exit 0; }
+
+vals=
+i=0
+for n in $NAMES; do
+	v=$(rd 14 $((132754 + 14 * i)))
+	i=$((i + 1))
+	ok=1
+	[ ${#v} -eq 28 ] || ok=0
+	case "$v" in *[!0-9a-f]*) ok=0 ;; esac
+	if [ $ok = 1 ]; then
+		case "$n" in
+		pwrlevel*)
+			x=$v
+			while [ -n "$x" ]; do
+				b=$((0x${x%"${x#??}"}))
+				x=${x#??}
+				[ "$b" -ge 1 ] && [ "$b" -le 63 ] || ok=0
+			done
+			;;
+		*)
+			[ "$v" = ffffffffffffffffffffffffffff ] && ok=0
+			;;
+		esac
+	fi
+	[ $ok = 1 ] || { msg "tabela $n invalida"; exit 0; }
+	vals="$vals $n=$v"
+done
+
+for e in $vals; do
+	uci -q add_list wireless.radio1.mib="$e" || { uci -q revert wireless; msg "uci falhou, revertido"; exit 0; }
+done
+uci -q commit wireless || { uci -q revert wireless; msg "uci falhou, revertido"; exit 0; }
+msg "7 tabelas carregadas"
+exit 0
