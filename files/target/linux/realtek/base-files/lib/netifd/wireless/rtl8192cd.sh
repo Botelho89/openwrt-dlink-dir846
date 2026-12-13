@@ -63,7 +63,8 @@ drv_rtl8192cd_init_device_config() {
 	config_add_int led_type          # panel LED policy, vendor enum led_type (docs/LEDS.md)
 	# Board MIBs pushed before the radio comes up, one 'name=value' per entry, e.g.
 	# DIR-846: list mib 'rfe_type=1' (external 2.4 GHz PA/LNA, the stock value).
-	# Names are vendor MIB names (/proc/wlanN/mib_*); invalid entries are skipped.
+	# Names are vendor MIB names (/proc/wlanN/mib_*). An entry the driver rejects
+	# keeps the radio down: the driver refuses a config file it cannot apply in full.
 	config_add_array mib
 }
 

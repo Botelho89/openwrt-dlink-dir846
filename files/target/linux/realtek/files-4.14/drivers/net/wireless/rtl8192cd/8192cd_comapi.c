@@ -3433,16 +3433,30 @@ int rtl_siwpmkid(struct net_device *dev,
 void del_mib_list(struct net_device *dev);
 int CfgFileSetMib(struct net_device *dev, char *buf);
 
+/*
+ * DIR-846 W2d-L / L1: CfgFileProc returns > 0 (bytes read) only when the whole
+ * config file was applied, and only then prints "Success". Every other outcome
+ * is an error the open path turns into "radio stays down":
+ *   -ENOMEM          no 64 KiB buffer
+ *   -errno           CfgFileRead failed (file missing, read error)
+ *   0                empty file
+ *   -EFBIG           ret >= MAX_CONFIG_FILE_SIZE - 1: get_line() returns p + 1
+ *                    past the terminator, so a full (or one-short, without a
+ *                    trailing newline) buffer would be read past its end
+ *   CfgFileSetMib()  -EINVAL (a line was rejected) or -ENOMEM
+ * On 0 and -EFBIG the MIB is not touched (no del_mib_list, no set_mib).
+ * Also reached from the "cfgfile" private ioctl with IRQs off: no new printk.
+ */
 int CfgFileProc(struct net_device *dev)
 {
 	//RTL_PRIV *priv = dev->priv;
 	unsigned char *mem_ptr;
-	int ret = 0;
+	int ret = 0, err;
 	
 	printk("-------> Set MIB from " CFG_FILE_PATH "\n");	
 	if((mem_ptr = (unsigned char *)kmalloc(MAX_CONFIG_FILE_SIZE, GFP_ATOMIC)) == NULL) {
 		printk("%s: not enough memory\n", __FUNCTION__);
-		return -1;
+		return -ENOMEM;
 	}
 	
 	memset(mem_ptr, 0, MAX_CONFIG_FILE_SIZE);
@@ -3455,11 +3469,23 @@ int CfgFileProc(struct net_device *dev)
 		goto proc_exit;
 	}
 
+	if (ret == 0)
+		goto proc_exit;
+
+	if (ret >= MAX_CONFIG_FILE_SIZE - 1) {
+		ret = -EFBIG;
+		goto proc_exit;
+	}
+
 	//printk("%s\n", mem_ptr);
 
 	del_mib_list(dev);
 
-	CfgFileSetMib(dev, mem_ptr);
+	err = CfgFileSetMib(dev, mem_ptr);
+	if (err < 0) {
+		ret = err;
+		goto proc_exit;
+	}
 
 	printk("<------- Set MIB from " CFG_FILE_PATH " Success\n");
 
@@ -3561,30 +3587,33 @@ static int rewrite_line (unsigned char **dst, unsigned char **src)
 }
 
 
+/*
+ * DIR-846 W2d-L / L1: returns 0 when every "<ifname>_<mib>=<value>" line was
+ * accepted, -EINVAL when at least one was rejected (all lines are still
+ * applied and each rejected one is printed; the error comes at the end) and
+ * -ENOMEM when cmd_buf cannot be allocated. Rejected besides set_mib() < 0:
+ * a line of this interface without '=' (miblen used to be computed from a
+ * NULL loc) and any line of MAX_PARAM_BUF_SIZE or more (rewrite_line() copies
+ * into cmd_buf without a bound). Not rejections: empty values, lines of other
+ * interfaces, comments, blank lines.
+ * The mibstr/valstr copies are gone: they only fed a commented-out printk and
+ * overflowed the 20-byte mibstr on a rejected key of 21+ characters.
+ * (The VENDOR_PARAM_COMPATIBLE branch is not built and was already broken.)
+ */
 int CfgFileSetMib(struct net_device *dev, char *buf)
 {
 	RTL_PRIV *priv = GET_DEV_PRIV(dev);
 	unsigned char *line_head, *next_head;
-	unsigned char *cmd_buf, *mibstr, *valstr, *mibstart;
+	unsigned char *cmd_buf, *mibstart;
 	//struct mib_cfg_func *tmp_mibcfg;
-	int ret = 0;
+	int ret = 0, rejected = 0;
 #ifdef VENDOR_PARAM_COMPATIBLE
 	int arg_num = sizeof(RTL_SUPPORT_MIBCFG)/sizeof(struct mib_cfg_func);
 #endif //VENDOR_PARAM_COMPATIBLE
 
 	if((cmd_buf = (unsigned char *)kmalloc(MAX_PARAM_BUF_SIZE, GFP_ATOMIC)) == NULL) {
 		printk("%s(%d): not enough memory\n", __FUNCTION__, __LINE__);
-		return -1;
-	}
-	
-	if((mibstr = (unsigned char *)kmalloc(20, GFP_ATOMIC)) == NULL) {
-		printk("%s(%d): not enough memory\n", __FUNCTION__, __LINE__);
-		return -1;
-	}
-	
-	if((valstr = (unsigned char *)kmalloc(MAX_PARAM_BUF_SIZE, GFP_ATOMIC)) == NULL) {
-		printk("%s(%d): not enough memory\n", __FUNCTION__, __LINE__);
-		return -1;
+		return -ENOMEM;
 	}
 	
 	next_head = buf;
@@ -3595,8 +3624,6 @@ int CfgFileSetMib(struct net_device *dev, char *buf)
 		//int i=0;
 		
 		memset(cmd_buf, 0, MAX_PARAM_BUF_SIZE);
-		memset(mibstr, 0, 20);
-		memset(valstr, 0, MAX_PARAM_BUF_SIZE);
 		
 		line_head = next_head;
 		next_head = get_line(&line_head);
@@ -3605,6 +3632,11 @@ int CfgFileSetMib(struct net_device *dev, char *buf)
 		
 		if (line_head[0] == '#')
 			continue;
+
+		if (strlen(line_head) >= MAX_PARAM_BUF_SIZE) {
+			rejected++;
+			continue;
+		}
 		
 		len = rewrite_line(&cmd_buf, &line_head);
 		//printk("%s (%d)\n", cmd_buf, len);
@@ -3634,6 +3666,11 @@ int CfgFileSetMib(struct net_device *dev, char *buf)
 			continue;
 		
 		loc = strchr(mibstart, '=');
+		if (loc == NULL) {
+			printk("CFGFILE set_mib \"%s\" failed \n", mibstart);
+			rejected++;
+			continue;
+		}
 		miblen = (u32)loc - (u32)mibstart;
 		vallen = len - (strlen(dev->name)+1) - (miblen+1);
 		
@@ -3641,11 +3678,8 @@ int CfgFileSetMib(struct net_device *dev, char *buf)
 			
 			ret = set_mib(priv, mibstart);
 			if (ret < 0) {
-				strncpy(mibstr, mibstart, miblen);
-				strncpy(valstr, (char*)((u32)loc+1), vallen);
-				//printk("(%s) = (%s) (%d)\n", mibstr, valstr, vallen);
 				printk("CFGFILE set_mib \"%s\" failed \n", mibstart);
-				//return -1;
+				rejected++;
 			}
 
 #endif // VENDOR_PARAM_COMPATIBLE
@@ -3654,10 +3688,8 @@ int CfgFileSetMib(struct net_device *dev, char *buf)
 	} while (1);
 
 	kfree(cmd_buf);
-	kfree(mibstr);
-	kfree(valstr);
 	
-	return ret;
+	return rejected ? -EINVAL : 0;
 }
 
 void del_mib_list(struct net_device *dev)

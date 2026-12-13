@@ -7700,7 +7700,22 @@ int rtl8192cd_open(struct net_device *dev)
 		//memset(priv->pmib, 0, sizeof(struct wifi_mib));
 		//set_mib_default(priv);
 
-		CfgFileProc(dev);
+		/*
+		 * DIR-846 W2d-L / L1: keep the radio down unless the whole config
+		 * file was applied (see CfgFileProc). Nothing to undo: no lock,
+		 * allocation, IRQ or init_hw so far. The only hardware write so far
+		 * is REG32(0xB8000064) |= 0x1F above, the same state the probe leaves
+		 * (rtl8192cd_init_one); close clears it, and its only reader is
+		 * force_stop_wlan_hw, reached only when init_hw fails further down.
+		 * The internal callers of rtl8192cd_open (WPS client, VXD, VAP
+		 * restart, enable_vxd_ap) ignore the return value; none of them is
+		 * reachable with the DIR-846 handler today.
+		 */
+		rc = CfgFileProc(dev);
+		if (rc <= 0) {
+			printk(KERN_ERR "%s: config file rejected (%d), radio stays down\n", dev->name, rc);
+			return rc ? rc : -EINVAL;
+		}
 	}
 #endif
 
