@@ -53,6 +53,78 @@ IFCONFIG=/sbin/ifconfig
 CFGDIR=/etc/Wireless
 CFGDIR_RAM=/tmp         # /etc/Wireless must be a symlink to this tmpfs dir (stock does the same)
 CFGFILE="$CFGDIR/RTL8192CD.dat"
+BOARDFILE=/tmp/sysinfo/board_name
+# boot clearance, created by /etc/init.d/dir846-wifi (S99)
+WIFI_OK=/tmp/dir846-wifi.ok
+
+# DIR-846 only: the radio waits for the boot guard. netifd first runs this handler at
+# S20, when the overlay may still be in RAM and nobody has counted this boot yet; the
+# guard counts it on flash at S99 and only then asks netifd to bring the radio up.
+# An unknown board fails closed.
+rtl_boot_liberado() {
+	local board
+
+	[ -e "$WIFI_OK" ] && return 0
+	board="$(cat "$BOARDFILE" 2>/dev/null)"
+	[ -n "$board" ] && [ "$board" != dir-846-a1 ]
+}
+
+# An open network is refused on the DIR-846 (its seed config is open and on the LAN, one
+# `disabled=0` away from the air) and on an unknown board.
+rtl_aberta_ok() {
+	local board
+
+	board="$(cat "$BOARDFILE" 2>/dev/null)"
+	[ -n "$board" ] && [ "$board" != dir-846-a1 ]
+}
+
+# ── What may go between quotes in the .dat ───────────────────────────────────
+# One value = one line there, so a newline in a key would inject a line of its own (e.g.
+# encmode=0, an open AP). set_mib() also drops a leading 0x/0X from ANY value without a
+# word (8192cd_ioctl.c, set_mib): the AP would come up with another key or ssid.
+#
+# ${#x} and the patterns below work on BYTES on the target: BusyBox 1.31.1 is built
+# without LOCALE_SUPPORT/UNICODE_SUPPORT, and ash matches with musl's fnmatch()
+# (shell/ash.c:6289), which in the C locale keeps bytes >= 0x80 out of both [:cntrl:]
+# and the " "-"~" range.
+rtl_texto_ok() {
+	case "$1" in
+		""|0[xX]*|*\"*|*[[:cntrl:]]*) return 1 ;;
+	esac
+	return 0
+}
+
+rtl_ssid_ok() {
+	rtl_texto_ok "$1" && [ ${#1} -le 32 ]
+}
+
+# 8-63 printable ASCII characters, or the 64 hex digits of a raw PSK.
+rtl_psk_ok() {
+	rtl_texto_ok "$1" || return 1
+	case "$1" in *[!\ -~]*) return 1 ;; esac
+	[ ${#1} -ge 8 ] && [ ${#1} -le 63 ] && return 0
+	[ ${#1} -eq 64 ] || return 1
+	case "$1" in *[!0-9A-Fa-f]*) return 1 ;; esac
+	return 0
+}
+
+# One line, exactly, for each MIB that decides whether the network is protected: a second
+# one (a `list mib` entry, two vifs on one ifname) would win silently, the last one applies.
+rtl_dat_ok() {
+	local p="$1" enc="$2" k chaves="ssid encmode psk_enable"
+
+	[ "$enc" = none ] || chaves="$chaves passphrase"
+	for k in $chaves; do
+		[ "$(grep -c "^${p}_$k=" "$CFGFILE")" = 1 ] || return 1
+	done
+	return 0
+}
+
+rtl_vif_recusada() {	# $1 = netifd error, $2 = the rule, never the value
+	_rtl_vif_failed=1
+	logger -t rtl8192cd "$1: $2; radio not brought up"
+	wireless_setup_vif_failed "$1"
+}
 
 drv_rtl8192cd_init_device_config() {
 	config_add_string path phy 'macaddr:macaddr'
@@ -104,7 +176,9 @@ rtl_htmode_to_offset() {
 	esac
 }
 
-# UCI encryption -> .dat security lines.
+# UCI encryption -> .dat security lines. WPA Enterprise (wpa, wpa2, wpa-mixed) is refused:
+# there is no 802.1X here, and it used to come up as WPA-PSK with the RADIUS secret as key.
+# The key goes through printf: echo may interpret a backslash in it.
 # encmode: 0=none 1=wep40 5=wep104 2=TKIP 4=CCMP 6=mixed (dot11PrivacyAlgrthm)
 # psk_enable bitmask: 1=WPA 2=WPA2 3=WPA+WPA2. (8=WPA3 exists only in newer
 #   vendor drops -- this driver vintage has no wpa3/ tree and no wpa3_cipher
@@ -119,27 +193,27 @@ rtl_emit_encryption() {
 			echo "${p}_encmode=0"
 			echo "${p}_psk_enable=0"
 			;;
-		psk2*|wpa2*)
+		psk2|psk2+*)
 			echo "${p}_authtype=0"
 			echo "${p}_encmode=4"
 			echo "${p}_psk_enable=2"
 			echo "${p}_wpa2_cipher=8"
-			echo "${p}_passphrase=\"$key\""
+			printf "${p}_passphrase=\"%s\"\n" "$key"
 			;;
-		psk-mixed*|wpa-mixed*)
+		psk-mixed|psk-mixed+*)
 			echo "${p}_authtype=0"
 			echo "${p}_encmode=6"
 			echo "${p}_psk_enable=3"
 			echo "${p}_wpa_cipher=10"
 			echo "${p}_wpa2_cipher=10"
-			echo "${p}_passphrase=\"$key\""
+			printf "${p}_passphrase=\"%s\"\n" "$key"
 			;;
-		psk*|wpa*)
+		psk|psk+*)
 			echo "${p}_authtype=0"
 			echo "${p}_encmode=2"
 			echo "${p}_psk_enable=1"
 			echo "${p}_wpa_cipher=2"
-			echo "${p}_passphrase=\"$key\""
+			printf "${p}_passphrase=\"%s\"\n" "$key"
 			;;
 		*)
 			return 1
@@ -162,17 +236,39 @@ rtl8192cd_emit_vif() {
 	json_select ..
 
 	[ -n "$ifname" ] || ifname="$phy_ifname"
+	[ -n "$encryption" ] || encryption=none		# netifd's own default
 
+	# Everything is checked BEFORE the first line of this vif is written.
 	[ "$mode" = "ap" ] || {
-		_rtl_vif_failed=1
-		wireless_setup_vif_failed UNSUPPORTED_MODE
+		rtl_vif_recusada UNSUPPORTED_MODE "only mode ap"
+		return 1
+	}
+	case "$encryption" in
+		none)
+			rtl_aberta_ok || {
+				rtl_vif_recusada OPEN_NOT_ALLOWED "encryption none is not accepted on this board, use psk2"
+				return 1
+			} ;;
+		psk|psk+*|psk2|psk2+*|psk-mixed|psk-mixed+*) ;;
+		*)
+			rtl_vif_recusada UNSUPPORTED_ENCRYPTION "only psk2, psk-mixed and psk"
+			return 1 ;;
+	esac
+	rtl_ssid_ok "$ssid" || {
+		rtl_vif_recusada INVALID_SSID "1 to 32 bytes, no double quote or control character, not starting with 0x"
+		return 1
+	}
+	[ "$encryption" = none ] || rtl_psk_ok "$key" || {
+		rtl_vif_recusada INVALID_KEY "8 to 63 printable ASCII characters or 64 hex digits, no double quote, not starting with 0x"
 		return 1
 	}
 
 	{
 		echo "${ifname}_opmode=16"
-		echo "${ifname}_ssid=\"$ssid\""
-		[ -n "$hidden" ]   && echo "${ifname}_hiddenAP=$hidden"
+		printf "${ifname}_ssid=\"%s\"\n" "$ssid"
+		# always written: the driver keeps its MIBs between opens, so an option that is
+		# removed from uci would otherwise stay in force until a reboot
+		echo "${ifname}_hiddenAP=${hidden:-0}"
 		[ -n "$maxassoc" ] && echo "${ifname}_stanum=$maxassoc"
 		# ── 802.11r ──────────────────────────────────────────────────────────
 		# EMITTED BEFORE rtl_emit_encryption ON PURPOSE. The driver builds its
@@ -199,11 +295,16 @@ rtl8192cd_emit_vif() {
 	} >> "$CFGFILE" || {
 		# The ssid/opmode lines are ALREADY in the .dat at this point: the caller must
 		# not bring the radio up (it would be an open AP with this ssid). See _rtl_vif_failed.
-		_rtl_vif_failed=1
-		wireless_setup_vif_failed UNSUPPORTED_ENCRYPTION
+		rtl_vif_recusada VIF_WRITE_FAILED "could not write the config file"
 		return 1
 	}
 
+	case "$ifname" in
+		"$phy_ifname") _rtl_raizes="${_rtl_raizes}1" ;;
+		"$phy_ifname"-va*) ;;
+		*) _rtl_raizes=estranha ;;
+	esac
+	rtl_dat_ok "$ifname" "$encryption" || _rtl_dat_ruim=1
 	_rtl_vifs="$_rtl_vifs $name:$ifname"
 	return 0
 }
@@ -239,7 +340,7 @@ rtl_find_phy() {
 }
 
 drv_rtl8192cd_setup() {
-	local phy_ifname _rtl_vifs="" _rtl_vif_failed=""
+	local phy_ifname _rtl_vifs="" _rtl_vif_failed="" _rtl_raizes="" _rtl_dat_ruim=""
 	local channel htmode country band phy macaddr
 	local beacon_int dtim_period v mibs m
 
@@ -264,6 +365,15 @@ drv_rtl8192cd_setup() {
 		return 1
 	}
 
+	rtl_boot_liberado || {
+		logger -t rtl8192cd "radio waits for the boot clearance ($WIFI_OK, /etc/init.d/dir846-wifi)"
+		wireless_setup_failed BOOT_NAO_LIBERADO
+		return 1
+	}
+
+	# Down before any check of the config: a refused one must not leave the previous one on the air.
+	$IFCONFIG "$phy_ifname" down
+
 	# Stock symlinks /etc/Wireless -> /tmp so this never touches flash. Never mkdir it
 	# here: a real directory lives on the overlay (a flash write on every `wifi up`), and
 	# with a broken link every write below fails and the driver comes up on its own
@@ -275,8 +385,6 @@ drv_rtl8192cd_setup() {
 		wireless_setup_failed CFGDIR_NOT_TMPFS
 		return 1
 	}
-
-	$IFCONFIG "$phy_ifname" down
 
 	# Radio-level MIBs. phyBandSelect: 1 = 2.4 GHz, 2 = 5 GHz.
 	{
@@ -297,13 +405,13 @@ drv_rtl8192cd_setup() {
 			case "$m" in
 				[A-Za-z]*=*)
 					case "${m%%=*}" in
-						*[!A-Za-z0-9_]*) logger -t rtl8192cd "mib ignorada: $m" ;;
+						*[!A-Za-z0-9_]*) logger -t rtl8192cd "mib ignorada: ${m%%=*}" ;;
 						*) case "${m#*=}" in
-							""|*[!A-Za-z0-9_.:-]*) logger -t rtl8192cd "mib ignorada: $m" ;;
+							""|*[!A-Za-z0-9_.:-]*) logger -t rtl8192cd "mib ignorada: ${m%%=*}" ;;
 							*) echo "${phy_ifname}_$m" ;;
 						   esac ;;
 					esac ;;
-				*) logger -t rtl8192cd "mib ignorada: $m" ;;
+				*) logger -t rtl8192cd "mib ignorada: ${m%%=*}" ;;
 			esac
 		done
 		[ -n "$beacon_int" ]  && echo "${phy_ifname}_bcnint=$beacon_int"
@@ -326,12 +434,22 @@ drv_rtl8192cd_setup() {
 		return 1
 	}
 
+	# The driver skips, without a word, lines meant for another interface. Without exactly
+	# one vif on the root device it would beacon its probe-time default: an OPEN network.
+	[ "$_rtl_raizes" = 1 ] && [ -z "$_rtl_dat_ruim" ] || {
+		rm -f "$CFGFILE"
+		logger -t rtl8192cd "config file refused: needs one wifi-iface on $phy_ifname (others only on $phy_ifname-va*) and one ssid/encryption line for each; radio not brought up"
+		wireless_setup_failed DAT_INVALIDO
+		return 1
+	}
+
 	[ -n "$macaddr" ] && $IFCONFIG "$phy_ifname" hw ether "$macaddr"
 
 	# Bringing the root device up makes the driver read RTL8192CD.dat and apply
 	# every line (8192cd_osdep.c:7703 -> CfgFileProc). Look for
 	# "-------> Set MIB from /etc/Wireless/RTL8192CD.dat" in dmesg.
 	$IFCONFIG "$phy_ifname" up || {
+		rm -f "$CFGFILE"
 		wireless_setup_failed IFUP_FAILED
 		return 1
 	}

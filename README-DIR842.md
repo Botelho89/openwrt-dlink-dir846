@@ -91,6 +91,11 @@ CPU ~99.7 % idle. As far as we know this is the first working mainline OpenWrt
   (ℹ LuCI's status panel for the **2.4 GHz** radio shows dashes/0 dBm — cosmetic: the
   vendor driver has no nl80211, so iwinfo can't read it. The AP still works; client
   list lives in `/proc/wlan0/sta_info`. See `docs/WIFI-DUAL-BAND.md` §8.)
+  ⚠ The 2.4 GHz handler refuses a config the driver could not honour, and then keeps the
+  radio **down**: the reason is in `logread` (tag `rtl8192cd`), never the value. SSID: 1 to 32
+  bytes. Key: 8 to 63 printable ASCII characters, or 64 hex digits. Neither may contain `"`,
+  nor start with `0x` (the driver silently strips it). `psk2`, `psk-mixed` and `psk` only:
+  WPA Enterprise (`wpa`, `wpa2`) is refused instead of coming up as WPA-PSK.
 
 - **2.4 GHz WiFi** — the on-SoC WMAC via the vendor `rtl8192cd` driver (WEXT, in-kernel
   WPA2-PSK). Both radios run concurrently, bridged into `br-lan` (⚠ **both ship open** —
