@@ -1,0 +1,146 @@
+#!/bin/sh /etc/rc.common
+# DIR-846: boot guard for the 2.4 GHz radio.
+#
+# With the Wi-Fi config saved, a crash while the radio comes up would repeat on every boot,
+# and without LAN the only way out is TFTP recovery, which wipes the config. So each boot
+# that is about to turn the radio on is counted on flash FIRST; after two in a row that
+# never got confirmed, the next one comes up with LAN and no Wi-Fi.
+#
+#   S20  netifd calls lib/netifd/wireless/rtl8192cd.sh, which refuses: no clearance yet
+#   S99  this script counts the boot on flash, gives the clearance and turns the radio on
+#   +300 s  the boot is confirmed: the count is erased
+#
+# Why here and not in the handler: on the first boot after a flash the overlay lives in
+# RAM until `mount_root done`, so a count written at S20 would be lost. As a
+# bonus LAN and SSH are up before the radio, on every boot.
+#
+# A blocked boot that stays up for 300 s also erases the count: the NEXT boot tries again.
+# To turn the radio on right away:  /etc/init.d/dir846-wifi liberar
+# To force a boot without Wi-Fi by hand: cut the power before the 5 minutes, up to three
+# times (twice if the count was already 1, once if it was 2).
+#
+# What it does NOT do:
+#   - a silent hang does not reboot by itself (no hardware watchdog in use): pull the plug;
+#   - with the LAN dead but the system alive, the count is erased at 300 s all the same;
+#   - a crash that always comes after 300 s is never counted.
+# Any reboot before the 300 s counts, including `reboot` and the button.
+#
+# /etc/dir846-wifi-tentativas is outside /etc/config on purpose: sysupgrade does not keep
+# it, so a new image starts from zero.
+#
+# ⚠ Do NOT set USE_PROCD (this fork's rc.common treats ANY value as procd mode and silently
+# replaces start() -- same trap as dir842-asic).
+START=99
+EXTRA_COMMANDS="liberar"
+EXTRA_HELP="	liberar	Forget the failed attempts, re-read the config and turn the 2.4 GHz radio on now"
+
+NOTA=/etc/dir846-wifi-tentativas
+OK=/tmp/dir846-wifi.ok
+PIDF=/tmp/dir846-wifi.pid
+ARMADO=/tmp/dir846-wifi.armado
+MOUNTS=/proc/mounts
+BOARDFILE=/tmp/sysinfo/board_name
+MAX=2
+ESTAVEL=300
+RADIO='{"device":"radio1"}'
+
+diz() {
+	logger -t dir846-wifi "$*"
+}
+
+e_o_846() {
+	[ "$(cat "$BOARDFILE" 2>/dev/null)" = dir-846-a1 ]
+}
+
+tentativas() {	# anything but 1 or 2 (a write cut short by a power loss) is one attempt
+	local n
+
+	[ -e "$NOTA" ] || { echo 0; return; }
+	n="$(cat "$NOTA" 2>/dev/null)"
+	case "$n" in
+		1|2) echo "$n" ;;
+		*) echo 1 ;;
+	esac
+}
+
+arma_temporizador() {
+	local velho
+
+	# the pid file outlives a killed timer: make sure the pid is still one of ours
+	velho="$(cat "$PIDF" 2>/dev/null)"
+	[ -n "$velho" ] && grep -qs dir846-wifi "/proc/$velho/cmdline" && kill "$velho" 2>/dev/null
+	cat /proc/uptime > "$ARMADO"
+	(
+		trap '' HUP
+		sleep "$ESTAVEL"
+		if rm -f "$NOTA"; then
+			sync
+			diz "$ESTAVEL s estavel: nota apagada"
+		else
+			diz "$ESTAVEL s estavel, mas nao consegui apagar a nota"
+		fi
+		rm -f "$PIDF"
+	) < /dev/null > /dev/null 2>&1 &
+	echo $! > "$PIDF"
+}
+
+start() {
+	local n
+
+	e_o_846 || return 0
+	[ -e "$OK" ] && return 0
+
+	[ "$(uci -q get wireless.radio1.type)" = rtl8192cd ] && [ "$(uci -q get wireless.radio1.disabled)" != 1 ] || {
+		[ -e "$NOTA" ] && rm -f "$NOTA" && sync
+		: > "$OK"
+		diz "radio desligado na config: liberado para uso manual"
+		return 0
+	}
+
+	grep -q ' /overlay jffs2 ' "$MOUNTS" || {
+		diz "overlay nao e jffs2, nao da para contar este boot: Wi-Fi desligado"
+		return 0
+	}
+
+	n="$(tentativas)"
+	[ "$n" -ge "$MAX" ] && {
+		diz "$MAX boots seguidos sem confirmacao: Wi-Fi desligado neste boot; para ligar agora: /etc/init.d/dir846-wifi liberar"
+		arma_temporizador
+		return 0
+	}
+
+	n=$((n + 1))
+	{ echo "$n" > "$NOTA.tmp" && mv "$NOTA.tmp" "$NOTA" && sync; } 2>/dev/null
+	[ "$(cat "$NOTA" 2>/dev/null)" = "$n" ] || {
+		diz "nao consegui gravar a nota em $NOTA: Wi-Fi desligado"
+		return 0
+	}
+
+	arma_temporizador
+	: > "$OK"
+	diz "tentativa $n de $MAX: ligando o radio"
+	# The down is not optional: the refusal at S20 left retry_setup_failed set in netifd, and
+	# only a down clears it; an up alone is ignored (netifd wireless.c). If netifd is in the
+	# middle of a setup, the up may take some 10 s more.
+	ubus call network.wireless down "$RADIO" > /dev/null 2>&1 &&
+	ubus call network.wireless up "$RADIO" > /dev/null 2>&1 ||
+		diz "o netifd recusou o down/up do radio1"
+	return 0
+}
+
+liberar() {
+	local i=0
+
+	e_o_846 || return 0
+	rm -f "$NOTA" "$OK"
+	# netifd only reads uci here; without it the radio would come up with the old config.
+	ubus call network reload > /dev/null 2>&1
+	# ⚠ this status carries the Wi-Fi key: it goes to jsonfilter and nowhere else
+	while [ "$(ubus call network.wireless status "$RADIO" 2>/dev/null | jsonfilter -e '@.radio1.pending')" = true ] && [ $i -lt 15 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	start
+	[ -e "$OK" ] || ubus call network.wireless down "$RADIO" > /dev/null 2>&1
+	return 0
+}
